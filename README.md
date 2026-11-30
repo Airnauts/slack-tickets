@@ -73,6 +73,32 @@ to keep it on your machine. A template is in
 the register in your home folder. It prints at most 1 MB, and nothing when the register or its folder is a link. In a
 git worktree it also finds a register that is only in the main checkout.
 
+## A channel that is not only tickets
+
+A ticket is a top-level message that starts with `*Q:` and has an `Urgency:` or an `Asked by:` field, bold or not.
+Older tickets have a plain `Urgency:` line and no "Asked by", and still count. A message that only starts like a ticket
+is left out, and `--list` and `--answers` say how many there were.
+
+A ticket is closed by a check mark from its author or from the app's own token. Anyone else's check mark, a client's
+"seen" for example, leaves it open. A ticket the app posted and a person closed by hand from their own account shows as
+open again; Claude tells you, and closes it with `tickets.py --close <ts>` on your go.
+
+When a client answers in the channel instead of the thread, `--answers` shows the first three messages that other
+people posted after an unanswered ticket and before the next one, each shown once, marked as not in its thread. An
+answer posted after three other messages is not shown; the ticket stays at no reply yet. Claude treats what is shown as
+hints and asks for the answer in the thread.
+
+When the channel also carries conversation, `--list` says so, and Claude ends each new ticket with one line asking for
+the answer in its thread. Tickets in a channel of their own do not change.
+
+After the first `tickets.py --answers`, the script reads the channel from the oldest ticket that was open at the last
+check, and never less than the last two weeks. It cannot see a ticket closed before that and opened again by removing
+its check mark, or a reply added to a ticket that was closed more than two weeks ago. `tickets.py --answers --all`
+reads everything and starts over.
+
+A ticket posted from a person's account, not by an app, is marked so in `--list` and `--answers`: anyone
+in the channel can post a message shaped like a ticket.
+
 ## The script
 
 Claude runs it for you. By hand, with the two variables set (`--setup` needs neither):
@@ -98,8 +124,9 @@ anything with `--channel=<id>` ask you first. When Claude Code asks, answer yes 
 again" saves a rule that covers every `tickets.py` command, a post included. Your own permission rules come before the
 skill's: a rule of yours that allows every `python3` command makes all of them run without asking.
 
-It needs Python 3 and nothing else. It remembers which replies it has shown in `.slack-tickets/state.json` in the
-project, a folder it creates and keeps out of git. Git worktrees share the main checkout's file.
+It needs Python 3 and nothing else. It remembers which replies and hints it has shown, and where the oldest open ticket
+was, in `.slack-tickets/state.json` in the project, a folder it creates and keeps out of git. Git worktrees share the
+main checkout's file.
 
 An agent whose sandbox may not write to the main checkout keeps its own copy in its worktree, so a reply repeats once
 per worktree at most. To share it, add the main checkout's `.slack-tickets` folder to the folders the sandbox may
