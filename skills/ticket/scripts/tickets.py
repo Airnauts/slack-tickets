@@ -13,6 +13,7 @@
   tickets.py --check               says which channel and whose token (never prints the token)
   tickets.py --setup               prints the setup steps and the Slack app manifest (needs nothing, calls nobody)
   tickets.py --sources-template    prints the template for the register of client documents
+  tickets.py --sources             prints the register of client documents, if there is one
   tickets.py ... --channel=<id>    with any command: the channel for this run, when the project has none set
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
@@ -31,6 +32,7 @@ import datetime
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -40,6 +42,7 @@ import urllib.request
 
 KEYCHAIN = 'slack-tickets'
 CLOSED = 'white_check_mark'
+TIMESTAMP = re.compile(r'\d{10}\.\d{6}').fullmatch
 # The skill's own folder. realpath, so a symlinked script or skill folder still finds the files beside it.
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SETUP_FILES = (('The setup steps', 'references/setup.md'), ('The Slack app manifest', 'assets/slack-app-manifest.yaml'))
@@ -89,6 +92,53 @@ def show_file(title, name):
         pass
 
 
+def sources():
+    """The register of client documents: the project's (this checkout, then the main checkout), else the one under the
+    home folder. Never raises. Reads only a plain file with one name and at most 1 MB, reached through no link, so it
+    cannot print another file or stall."""
+    places = []
+    try:  # the top folders of this checkout and of the main one, as the state files find them
+        places += [(os.path.dirname(os.path.dirname(path)), ('.claude', 'slack-tickets', 'sources.md')) for path in reversed(state_paths())]
+    except Exception:  # the current folder may be gone
+        pass
+    try:
+        places.append((os.path.join(os.path.expanduser('~'), '.claude', 'slack-tickets'), (channel_id(), 'sources.md')))
+    except SystemExit:  # no channel is configured, so there is no second place
+        pass
+    for base, names in places:
+        path = os.path.join(base, *names)
+        if any(os.path.islink(os.path.join(base, *names[:depth])) for depth in range(1, len(names) + 1)):
+            print(f'(Not read: {path} is reached through a link.)')
+            continue
+        try:  # no following of a link and no waiting on a pipe; the checks and the read use one descriptor
+            with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))) as source:
+                info = os.fstat(source.fileno())
+                refusal = ('not a plain file' if not stat.S_ISREG(info.st_mode)
+                           else 'it has more than one name' if info.st_nlink != 1
+                           else 'over 1 MB' if info.st_size > 1_000_000 else '')
+                text = '' if refusal else source.read(1_000_000).decode('utf-8')
+        except FileNotFoundError:
+            continue
+        except Exception as error:  # unreadable or not UTF-8
+            print(f'(Not read: {path} ({type(error).__name__}).)')
+            continue
+        if refusal:
+            print(f'(Not read: {path} ({refusal}).)')
+            continue
+        text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', ' ', text).strip()
+        if not text:
+            print(f'The register is empty: {path}')
+            return
+        # The header's line count is what bounds the register: a line in the body can still look like the end marker.
+        lines = count(text.count('\n') + 1, 'line')
+        try:
+            print(f'===== The register: {path} ({lines}) =====\n{text}\n===== End of the register =====')
+        except Exception:  # a terminal that cannot show a character
+            pass
+        return
+    print('No register yet. tickets.py --sources-template prints the template.')
+
+
 def setup():
     """The setup steps and the Slack app manifest, from the skill's own folder, for an agent to lead someone through.
     Reads no token, checks no channel, calls nobody."""
@@ -126,6 +176,10 @@ def call(method, tok, read=False, **payload):
             sys.exit(f'{method}: {body.get("error", "unknown error")}{hint}')
         return body
     sys.exit(f'{method}: rate limited too many times')
+
+
+def count(number, noun):
+    return f'{number} {noun}' + ('' if number == 1 else 's')
 
 
 def save(path, value):
@@ -290,7 +344,7 @@ def post(path, flags):
         for t in tickets:
             mark = 'already posted' if done.get(t['id'], {}).get('details_ts') else 'to post'
             print(f'--- {t["id"]} ({mark})\n{t["top"]}\n  [thread]\n{t["details"]}\n')
-        print(f'Dry run: {len(tickets)} tickets for {channel}, nothing posted. Add --post to post.')
+        print(f'Dry run: {count(len(tickets), "ticket")} for {channel}, nothing posted. Add --post to post.')
         return
 
     tok = token()
@@ -312,7 +366,7 @@ def post(path, flags):
             state['link'] = call('chat.getPermalink', tok, read=True, channel=where, message_ts=state['ts']).get('permalink')
             save(result_path, done)
         print(f'{t["id"]}: {state.get("link")}')
-    print(f'Posted {len(tickets)} tickets. Results: {result_path}')
+    print(f'Posted {count(len(tickets), "ticket")}. Results: {result_path}')
 
 
 def fields(lines):
@@ -329,6 +383,17 @@ def history(channel, tok):
         if not cursor:
             break
     return sorted((m for m in messages if (m.get('text') or '').lstrip().startswith('*Q:')), key=lambda m: float(m['ts']))
+
+
+def replies(channel, tok, ts):
+    """Every message of a ticket's thread, the ticket first, over as many pages as Slack serves."""
+    messages, cursor = [], None
+    while True:
+        page = call('conversations.replies', tok, read=True, channel=channel, ts=ts, limit=200, **({'cursor': cursor} if cursor else {}))
+        messages += page.get('messages', [])
+        cursor = page.get('response_metadata', {}).get('next_cursor')
+        if not cursor:
+            return messages
 
 
 def listing():
@@ -361,24 +426,48 @@ def listing():
         print(f'- {question} [{level}; {day}{" by " + by if by else ""}; thread {thread}{fresh}; ts {t["ts"]}]')
 
 
+def ticket_at(ts, tok, channel):
+    """The message at ts when it is a top-level message that is a ticket, else None."""
+    parent = (call('conversations.replies', tok, read=True, channel=channel, ts=ts, limit=1).get('messages') or [{}])[0]
+    top_level = parent.get('thread_ts', ts) == ts
+    return parent if parent.get('ts') == ts and top_level and (parent.get('text') or '').lstrip().startswith('*Q:') else None
+
+
 def reply(ts, path, flags):
     with open(path, encoding='utf-8') as source:
         text = source.read().strip()
     if not text or '<@' in text or '<!' in text or len(text) > 3500:
         sys.exit('Not posted: a reply needs some text, mentions nobody and fits one message.')
-    if not re.fullmatch(r'\d{10}\.\d{6}', ts):
-        sys.exit('Not posted: the first argument is the ticket\'s timestamp, as printed by --answers (like 1795630143.783399).')
+    if not TIMESTAMP(ts):
+        sys.exit('Not posted: the first argument is the ticket\'s timestamp, as printed by --answers (like 1700000000.000100).')
     channel = channel_id()
     if '--post' not in flags:
         print(f'--- reply in the thread of {ts}\n{text}\n\nDry run for {channel}, nothing posted. Add --post to post.')
         return
     tok = token()
-    # Only a ticket's thread: the timestamp must be a top-level message that is a ticket.
-    parent = call('conversations.replies', tok, read=True, channel=channel, ts=ts, limit=1).get('messages', [{}])[0]
-    if parent.get('ts') != ts or not (parent.get('text') or '').lstrip().startswith('*Q:'):
+    if not ticket_at(ts, tok, channel):
         sys.exit('Not posted: that timestamp is not a ticket in this channel.')
     sent = call('chat.postMessage', tok, channel=channel, thread_ts=ts, text=text, unfurl_links=False, unfurl_media=False)
     print(f'Replied in the thread of {ts} ({sent["ts"]}).')
+
+
+def same_author(one, other):
+    """Two messages from the same person or the same bot; a message with neither has no author to share."""
+    return any(one.get(key) and one.get(key) == other.get(key) for key in ('user', 'bot_id'))
+
+
+def close(ts):
+    if not TIMESTAMP(ts):
+        sys.exit('Not closed: the argument is the ticket\'s timestamp, as printed by --answers (like 1700000000.000100).')
+    channel, tok = channel_id(), token()
+    ticket = ticket_at(ts, tok, channel)
+    if not ticket:
+        sys.exit('Not closed: that timestamp is not a ticket in this channel.')
+    if any(r.get('name') == CLOSED for r in ticket.get('reactions', [])):
+        print(f'Already closed {ts}.')
+        return
+    call('reactions.add', tok, channel=channel, timestamp=ts, name=CLOSED)
+    print(f'Closed {ts}.')
 
 
 def answers(flags):
@@ -409,12 +498,15 @@ def answers(flags):
         open_count += 0 if closed else 1
         last_seen = '0' if show_all else seen.get(ticket['ts'], '0')
         latest = ticket.get('latest_reply', '0')
-        fresh = []
+        fresh, fetched = [], False
         if ticket.get('reply_count') and (show_all or float(latest) > float(last_seen)):
-            thread = call('conversations.replies', tok, read=True, channel=channel, ts=ticket['ts'], limit=200).get('messages', [])[1:]
-            # The ticket's own Details reply is part of the ticket, not an answer (with or without the bold).
-            fresh = [r for r in thread if float(r['ts']) > float(last_seen) and not (r.get('text') or '').lstrip(' *\n').startswith('Details')]
+            thread, fetched = replies(channel, tok, ticket['ts'])[1:], True
+            # The ticket's own Details reply, from its author, is part of the ticket, not an answer (bold or not).
+            fresh = [r for r in thread if float(r['ts']) > float(last_seen)
+                     and not (same_author(r, ticket) and (r.get('text') or '').lstrip(' *\n').startswith('Details'))]
         if not fresh and not show_all:
+            if fetched and '--peek' not in flags:  # nothing to show, so no need to read it again until it grows
+                seen[ticket['ts']] = latest
             continue
         lines = plain(ticket['text']).split('\n')
         question = lines[0].strip('*').strip()
@@ -431,7 +523,7 @@ def answers(flags):
             seen[ticket['ts']] = latest
     if not shown:
         print('No new replies.')
-    print(f'{len(tickets)} tickets, {open_count} open.')
+    print(f'{count(len(tickets), "ticket")}, {open_count} open.')
     remember(state)
 
 
@@ -442,6 +534,8 @@ def main():
         setup()
     elif '--sources-template' in flags:
         show_file('The register template', 'assets/sources-template.md')
+    elif '--sources' in flags:
+        sources()
     elif '--check' in flags:
         print(f'Channel {channel_id()}.')
         who = call('auth.test', token())
@@ -450,11 +544,14 @@ def main():
         listing()
     elif '--answers' in flags:
         answers(flags)
-    elif '--reply' in flags and len(args) == 2:
+    elif '--reply' in flags:
+        if len(args) != 2:
+            sys.exit(__doc__)
         reply(args[0], args[1], flags)
-    elif '--close' in flags and len(args) == 1:
-        call('reactions.add', token(), channel=channel_id(), timestamp=args[0], name=CLOSED)
-        print(f'Closed {args[0]}.')
+    elif '--close' in flags:
+        if len(args) != 1:
+            sys.exit(__doc__)
+        close(args[0])
     elif len(args) == 1:
         post(args[0], flags)
     else:
