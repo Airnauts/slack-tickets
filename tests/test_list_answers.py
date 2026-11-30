@@ -24,6 +24,8 @@ CLOSED_BY_US = [{'name': 'white_check_mark', 'users': [BOT], 'count': 1}]
 STRANGERS = [{'name': 'white_check_mark', 'users': [ANN], 'count': 1}]
 US = {'ok': True, 'user_id': BOT, 'bot_id': APP}
 OLD_TOP = '*Q: {question}*\nUrgency: 🔴 Blocking\nOur decision: We will ship.\nContext: Why it matters.'
+LABEL_REFUSAL = ("Not posted: a reply outside a ticket's thread goes out under the app's name, so it starts with a bold "
+                 'label and the name it speaks for, like "*Reply* (Jo Tester): ".')
 
 
 def top(question='Can we ship on Friday?', by='Jo Tester'):
@@ -115,6 +117,11 @@ class ListingTests(SlackTestCase):
                 line = self.listed()[1]
                 self.assertIn('others replied;', line)
                 self.assertNotIn('NEW', line)
+
+    def test_a_remembered_time_that_is_a_number_does_not_hide_a_reply(self):
+        self.history(ticket(T1, reply_count=2, reply_users=[BOT, ANN], latest_reply='1700000500.000100'))
+        self.write_json('.slack-tickets/state.json', {'seen': {T1: 1700000600}})
+        self.assertIn('others replied, NEW since the last check;', self.listed()[1])
 
     def test_a_reply_with_nothing_remembered_is_new(self):
         self.history(ticket(T1, reply_count=2, reply_users=[BOT, ANN], latest_reply='1700000500.000100'))
@@ -599,16 +606,25 @@ class ReplyTests(SlackTestCase):
         return self.write('note.txt', text)
 
     def test_a_dry_run_prints_the_text_and_posts_nothing(self):
+        self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1)]})
+        self.slack.respond('auth.test', US)
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Tickets'}})
         result = self.run_main('--reply', T1, self.note('  We will go ahead with the default.\n'))
         self.assertIsNone(result.code)
-        self.assertEqual(result.out, f'--- reply in the thread of {T1}\nWe will go ahead with the default.\n\n'
-                                     f'Dry run for {CHANNEL}, nothing posted. Add --post to post.\n')
-        self.assertEqual(self.slack.calls, [])
+        lines = lines_of(result.out)
+        self.assertEqual(lines[0], f'--- reply in the thread of {T1}')
+        self.assertRegex(lines[1], r'^It starts with: .+ \| a ticket \| thread 0 \| this app: Tickets$')
+        self.assertTrue(lines[2].startswith('  *Q: Can we ship on Friday?*'), lines[2])
+        self.assertEqual(lines[3:], ['--- the reply', 'We will go ahead with the default.', '',
+                                     f'Dry run for {CHANNEL}, nothing posted. Add --post to post.'])
+        self.assertNotIn('chat.postMessage', self.slack.methods())
 
     def test_a_reply_that_is_refused(self):
         refused = {
             'a mention': '<@U0000000001> please look',
             'a broadcast': '<!here> look',
+            'a broadcast word': 'Hi @here, look',
+            'a broadcast word in capitals': '@Channel please',
             'an empty text': '  \n ',
             'a text that is too long': 'x' * 3501,
         }
@@ -619,52 +635,163 @@ class ReplyTests(SlackTestCase):
                     self.assertTrue(str(result.code).startswith('Not posted: a reply needs some text'), result)
                     self.assertEqual(self.slack.calls, [])
 
+    def test_a_reply_with_characters_that_cannot_be_seen_is_refused(self):
+        refused = {'a zero-width space': '\u200b', 'an escape': '\x1b', 'a tag character': '\U000e0041', 'a lone carriage return': '\r',
+                   'a vertical tab': '\x0b', 'a line separator': '\u2028', 'a soft hyphen': '\u00ad',
+                   'a right-to-left override': '\u202e'}
+        for why, char in refused.items():
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    result = self.run_main('--reply', T1, self.note(f'Fine{char} text'), *flags)
+                    self.assertEqual(result.code, 'Not posted: the reply holds characters that cannot be seen. Type it again as plain text.')
+                    self.assertEqual(self.slack.calls, [])
+
+    def test_a_reply_may_hold_an_emoji_with_a_variation_selector_or_a_joiner(self):
+        emoji = {'a check mark with a variation selector': '\u2714\ufe0f',
+                 'two emoji joined by a joiner': '\U0001f469\u200d\U0001f467',
+                 'a keycap emoji': '1\ufe0f\u20e3',
+                 'a keycap with no selector': '#\u20e3',
+                 'a rainbow flag': '\U0001f3f3\ufe0f\u200d\U0001f308',
+                 'a heart on fire': '\u2764\ufe0f\u200d\U0001f525'}
+        for why, char in emoji.items():
+            text = f'*Update* (Jo, today): done {char}'
+            with self.subTest(why=why, flags=()):
+                self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1)]})
+                self.slack.respond('auth.test', US)
+                self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Tickets'}})
+                result = self.run_main('--reply', T1, self.note(text))
+                self.assertIsNone(result.code)
+                self.assertIn(f'--- the reply\n{text}\n', result.out)
+            with self.subTest(why=why, flags=('--post',)):
+                self.slack.calls.clear()
+                self.slack.respond('chat.postMessage', {'ok': True, 'ts': '1700000900.000100', 'channel': CHANNEL})
+                result = self.run_main('--reply', T1, self.note(text), '--post')
+                self.assertIsNone(result.code)
+                self.assertEqual(self.slack.made('chat.postMessage')[0]['text'], text)
+
+    def test_the_emoji_glue_stands_only_after_a_visible_character_that_is_not_ascii(self):
+        refused = {
+            'a joiner at the start': '\u200d done',
+            'a selector after plain text': 'done\ufe0f',
+            'a text selector after plain text': 'done\ufe0e',
+            'a joiner after a space': 'done \u200d',
+            'a joiner after a no-break space': 'done\u00a0\u200d',
+            'a joiner after an ideographic space': '\u3000\u200d',
+            'two selectors in a row': 'done \u2714\ufe0f\ufe0f',
+            'a joiner after a selector at the end': '\U0001f3f3\ufe0f\u200d',
+            'a joiner after a selector before a space': '\U0001f3f3\ufe0f\u200d done',
+            'a joiner after a selector before a letter': '\U0001f3f3\ufe0f\u200da',
+            'a joiner after a selector that follows plain text': 'a\ufe0f\u200d\U0001f525',
+            'two joiners after a selector': '\U0001f3f3\ufe0f\u200d\u200d\U0001f308',
+            'two joiners after an emoji': '\U0001f469\u200d\u200d\U0001f467',
+            'a selector after a joiner': '\U0001f469\u200d\ufe0f\U0001f467',
+            'a selector and a joiner before a selector': '\U0001f3f3\ufe0f\u200d\ufe0f',
+            'two selectors before a keycap': '1\ufe0f\ufe0f\u20e3',
+            'a second selector before a keycap after an emoji': '\u2714\ufe0f\ufe0f\u20e3',
+            'a selector alone at the start': '\ufe0f done',
+            'three hundred joiners': 'Fine' + '\u200d' * 300,
+            'three hundred joiners after an emoji': '\u2714' + '\u200d' * 300,
+        }
+        for why, text in refused.items():
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    result = self.run_main('--reply', T1, self.note(text), *flags)
+                    self.assertEqual(result.code, 'Not posted: the reply holds characters that cannot be seen. Type it again as plain text.')
+                    self.assertEqual(self.slack.calls, [])
+
+    def test_the_invisible_letters_and_marks_that_no_category_catches_are_refused(self):
+        invisible = {'a hangul filler': '\u3164', 'a hangul choseong filler': '\u115f', 'a hangul jungseong filler': '\u1160',
+                     'a braille blank': '\u2800', 'a combining grapheme joiner': '\u034f'}
+        for why, char in invisible.items():
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    result = self.run_main('--reply', T1, self.note(f'Fine{char} text'), *flags)
+                    self.assertEqual(result.code, 'Not posted: the reply holds characters that cannot be seen. Type it again as plain text.')
+                    self.assertEqual(self.slack.calls, [])
+
+    def test_a_mention_or_a_label_hidden_with_the_emoji_glue_is_refused(self):
+        refused = {
+            'a broadcast split by a joiner': '@\u200dhere',
+            'a mention split by a selector': '<\ufe0f@U0000000001>',
+            'a broadcast split by a selector': '<\ufe0f!here>',
+            'a label that names nobody': '*Reply* (\u200d): x',
+            'a broadcast after a letter and a joiner': '\u00e9\u200d@here',
+        }
+        for why, text in refused.items():
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    result = self.run_main('--reply', T1, self.note(text), *flags)
+                    self.assertTrue(str(result.code).startswith('Not posted: '), result)
+                    self.assertEqual(self.slack.calls, [])
+
+    def test_the_broadcast_words_are_found_whatever_stands_around_them(self):
+        found = ['@here', 'Hi @Here, look', '_@here_', '*@channel*', '~@everyone~', '@group', 'to @Group: hi', '_@group', 'x _@everyone_ y',
+                 '@@here', 'x @@channel']
+        absent = ['ann@everyone.example', 'ann@group.example', 'ann@here', '@herex', 'a@channel', 'at here']
+        for text in found:
+            with self.subTest(found=text):
+                self.assertTrue(self.tickets.BROADCAST(text))
+        for text in absent:
+            with self.subTest(absent=text):
+                self.assertFalse(self.tickets.BROADCAST(text))
+        result = self.run_main('--reply', T1, self.note('Fine _@here_ text'))
+        self.assertTrue(str(result.code).startswith('Not posted: a reply needs some text'), result)
+        self.assertEqual(self.slack.calls, [])
+
     def test_a_malformed_timestamp_is_refused(self):
         for ts in ('123', '1700000000', '1700000000.1', 'abc.def', '1700000000.000100x', ARABIC_INDIC_TS):
             with self.subTest(ts=ts):
                 result = self.run_main('--reply', ts, self.note('Fine text'), '--post')
-                self.assertTrue(str(result.code).startswith("Not posted: the first argument is the ticket's timestamp"))
+                self.assertTrue(str(result.code).startswith("Not posted: the first argument is the thread's timestamp"))
                 self.assertEqual(self.slack.calls, [])
 
-    def test_a_timestamp_whose_parent_is_not_a_ticket_is_refused(self):
+    def test_a_reply_outside_a_ticket_without_whose_words_is_refused(self):
+        in_thread = f"Not posted: that timestamp is a reply in the thread of {T2}. Use {T2}, the thread's top-level message."
         parents = {
-            'chatter': {'ts': T1, 'text': 'Good morning'},
-            'a reply inside a thread': {'ts': T2, 'text': '*Q: Something?*'},
-            'a message that only starts like one': {'ts': T1, 'text': '*Q:* anyone?'},
+            'chatter': ({'ts': T1, 'text': 'Good morning'}, LABEL_REFUSAL),
+            'a reply inside a thread': ({'ts': T2, 'text': '*Q: Something?*'}, in_thread),
+            'a message that only starts like one': ({'ts': T1, 'text': '*Q:* anyone?'}, LABEL_REFUSAL),
         }
-        for why, parent in parents.items():
+        for why, (parent, refusal) in parents.items():
             with self.subTest(why=why):
                 self.slack.calls.clear()
                 self.slack.respond('conversations.replies', {'ok': True, 'messages': [parent]})
                 result = self.run_main('--reply', T1, self.note('Fine text'), '--post')
-                self.assertEqual(result.code, 'Not posted: that timestamp is not a ticket in this channel.')
+                self.assertEqual(result.code, refusal)
                 self.assertEqual(self.slack.methods(), ['conversations.replies'])
 
     def test_an_empty_answer_is_not_a_ticket(self):
         self.slack.respond('conversations.replies', {'ok': True, 'messages': []})
         result = self.run_main('--reply', T1, self.note('Fine text'), '--post')
-        self.assertEqual(result.code, 'Not posted: that timestamp is not a ticket in this channel.')
+        self.assertEqual(result.code, 'Not posted: that timestamp is not a message in this channel.')
         self.assertEqual(self.slack.methods(), ['conversations.replies'])
 
     def test_a_reply_in_a_thread_is_refused_even_when_it_reads_like_a_ticket(self):
         self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1, thread_ts=T2)]})
         result = self.run_main('--reply', T1, self.note('Fine text'), '--post')
-        self.assertEqual(result.code, 'Not posted: that timestamp is not a ticket in this channel.')
+        self.assertEqual(result.code, f"Not posted: that timestamp is a reply in the thread of {T2}. Use {T2}, the thread's top-level message.")
         self.assertEqual(self.slack.methods(), ['conversations.replies'])
 
     def test_a_reply_to_an_old_format_ticket_is_posted(self):
         self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1, OLD_TOP.format(question='Can we ship?'))]})
         self.slack.respond('chat.postMessage', {'ok': True, 'ts': '1700000900.000100', 'channel': CHANNEL})
+        self.slack.respond('auth.test', US)
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Tickets'}})
         result = self.run_main('--reply', T1, self.note('Fine text'), '--post')
         self.assertIn('Replied in the thread of', result.out)
 
     def test_a_reply_to_a_ticket_is_posted_in_its_thread(self):
         self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1)]})
         self.slack.respond('chat.postMessage', {'ok': True, 'ts': '1700000900.000100', 'channel': CHANNEL})
+        self.slack.respond('auth.test', US)
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Tickets'}})
         result = self.run_main('--reply', T1, self.note('*Update* (Jo, today): we went ahead.\n'), '--post')
         self.assertIsNone(result.code)
-        self.assertEqual(result.out, f'Replied in the thread of {T1} (1700000900.000100).\n')
-        self.assertEqual(self.slack.methods(), ['conversations.replies', 'chat.postMessage'])
+        lines = lines_of(result.out)
+        self.assertRegex(lines[0], r'^It starts with: .+ \| a ticket \| thread 0 \| this app: Tickets$')
+        self.assertTrue(lines[1].startswith('  *Q: Can we ship on Friday?*'), lines[1])
+        self.assertEqual(lines[2:], [f'Replied in the thread of {T1} (1700000900.000100).'])
+        self.assertEqual(self.slack.methods(), ['conversations.replies', 'auth.test', 'users.info', 'chat.postMessage'])
         self.assertEqual(self.slack.made('conversations.replies')[0]['ts'], T1)
         self.assertEqual(self.slack.made('chat.postMessage')[0], {
             'channel': CHANNEL, 'thread_ts': T1, 'text': '*Update* (Jo, today): we went ahead.',
@@ -731,6 +858,27 @@ class PostTests(SlackTestCase):
             with self.subTest(line=line):
                 found = self.tickets.problems([{'id': 'a', 'top': f'*Q: Yes?*\n{line}', 'details': 'x'}])
                 self.assertEqual(found, [])
+
+    def test_problems_refuses_a_top_that_is_not_a_ticket(self):
+        cases = {
+            'the fields on the question line': '*Q: Which?* *Asked by:* Jo',
+            'a line before the question': 'Hello\n*Q: Which?*\n*Asked by:* Jo',
+            'a question that is not bold': 'Q: Which?\nAsked by: Jo',
+        }
+        for why, text in cases.items():
+            with self.subTest(why=why):
+                found = self.tickets.problems([{'id': 'a', 'top': text, 'details': 'x'}])
+                self.assertEqual(len(found), 1, found)
+                self.assertIn('the first line must start with "*Q:"', found[0])
+                self.assertIn('"Urgency" or "Asked by" field must be on a line after it', found[0])
+
+    def test_a_batch_that_holds_no_ticket_is_not_posted(self):
+        path = self.batch([{'id': 'a', 'top': '*Q: Which?* *Asked by:* Jo', 'details': 'x'}])
+        for flags in ((), ('--post',)):
+            with self.subTest(flags=flags):
+                result = self.run_main(path, *flags)
+                self.assertTrue(result.code.startswith('Not posted:\n  a: '), result.code)
+                self.assertEqual(self.slack.calls, [])
 
     def test_problems_refuses_duplicate_or_missing_ids(self):
         good = {'top': top(), 'details': 'x'}
@@ -938,6 +1086,21 @@ class MainTests(SlackTestCase):
                 self.assertEqual(result.code, self.tickets.__doc__)
                 self.assertEqual(result.out, '')
                 self.assertEqual(self.slack.calls, [])
+
+    def test_a_flag_the_script_does_not_know_prints_the_usage_before_anything_is_read_or_posted(self):
+        batch = self.write_json('batch.json', {'tickets': []})
+        for argv in (('--talk=1', batch, '--post'), ('--peak',), ('--talk', '--peak'), ('--answers', '--al'), ('--list', '--bogus'),
+                     ('--channel', '--list'), ('--thread', T1, '--all=1'), (batch, '--post', '--force'), ('--', '--list')):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual(result.code, self.tickets.__doc__)
+                self.assertEqual(result.out, '')
+                self.assertEqual(self.slack.calls, [])
+
+    def test_every_flag_the_script_knows_is_still_accepted(self):
+        for flags in (('--setup',), ('--sources-template',), ('--sources',), ('--setup', f'--channel={OTHER_CHANNEL}')):
+            with self.subTest(flags=flags):
+                self.assertIsNone(self.run_main(*flags).code)
 
     def test_the_channel_flag_works_in_process_too(self):
         del os.environ['SLACK_TICKETS_CHANNEL']

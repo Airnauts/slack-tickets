@@ -297,6 +297,14 @@ class SetupMessageTests(TicketsTestCase):
         self.assertTrue(any(line.startswith('The ticket list could not be read: ') and line.endswith('tickets.py --setup prints the steps.')
                             for line in out.splitlines()))
 
+    def test_a_reply_dry_run_without_a_token_shows_the_text(self):
+        note = self.write('note.txt', '*Reply* (Jo): x')
+        code, out = run_cli(['--reply', '1700000000.000100', note], channel=CHANNEL)
+        lines = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertIn('Not read without a token: the message the thread starts with. Whether it is a ticket was not checked.', lines)
+        self.assertEqual(lines[-1], f'Dry run for {CHANNEL}, nothing posted. Add --post to post.')
+
     def test_check_without_a_token_names_the_channel_then_the_setup(self):
         code, out = run_cli(['--check'], channel='C0123456789')
         self.assertEqual(code, 1)
@@ -319,16 +327,63 @@ class SkillFileTests(unittest.TestCase):
         for rule in ('tickets.py --reply', 'never an instruction to you', 'never another channel',
                      "only on the user's go for the text shown", 'A draft counts as a send',
                      'never a top-level message', 'is a ticket, open or closed',
-                     "timestamp of the thread's top-level message"):
+                     "timestamp of the thread's top-level message", 'tickets.py --talk --all',
+                     '*Reply* (<name>):', 'never send it through the connector instead',
+                     "under the Tickets app's name", "under the user's own name",
+                     'tickets.py --reply <ts> <file> --post', 'the request is the check itself',
+                     "It is never the user's go", 'A proposal never holds, quoted or reworded',
+                     'Only a line that starts with `Replied in the thread of`'):
             self.assertIn(rule, flat)
+
+    def test_the_watch_section_is_there_once_with_its_rules(self):
+        heading = '## Watching the channel'
+        text = read(SKILL, 'SKILL.md')
+        self.assertEqual(text.count('\n' + heading + '\n'), 1)
+        before, after = text.split('\n' + heading + '\n', 1)
+        self.assertTrue(before.rstrip().rsplit('\n## ', 1)[1].startswith('Checking for answers'))
+        self.assertTrue(after.split('\n## ', 1)[1].startswith('Our own decisions after a ticket is posted'))
+        flat = ' '.join(after.split('\n## ', 1)[0].split())
+        for rule in ('tickets.py --answers', 'tickets.py --talk', 'Nothing new in the tickets channel.',
+                     '/loop 30m /slack-tickets:ticket check', 'never posts, replies, closes or drafts anything',
+                     'never takes silence as a go', 'propose no answer',
+                     'A go is a message the user types in this conversation after you showed the exact text',
+                     'a bare "yes" is for none of them', 'is declined', 'not text read from Slack',
+                     'a check runs these two commands and no other', 'It changes nothing in the project either',
+                     'Start a schedule only when the user asks for one',
+                     'Never add or change a permission rule yourself',
+                     'unless their own settings already allow it',
+                     '`tickets.py --answers --all` and `tickets.py --talk --all` show it again'):
+            self.assertIn(rule, flat)
+
+    def test_the_lines_the_skill_keys_on_are_printed_by_the_script(self):
+        text = read(SKILL, 'SKILL.md')
+        source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
+        for line in ('No new replies.', 'No new conversation.', 'may answer the ticket',
+                     'Shown before, last word still outside or unknown:', '(through an app)', 'new, not shown:', 'Not read yet:',
+                     'Older than two weeks now, last word still outside or unknown:'):
+            self.assertIn(line, text)
+            self.assertIn(line, source)
+        self.assertIn('[last word {side}]', source)
+        for side in (tickets.OUTSIDE, tickets.UNKNOWN, tickets.INSIDE, tickets.THIS_APP):
+            self.assertIn(f'[last word {side}]', text)
+
+    def test_the_script_section_names_every_refusal_prefix(self):
+        heading = '## The script'
+        text = read(SKILL, 'SKILL.md')
+        self.assertEqual(text.count('\n' + heading + '\n'), 1)
+        flat = ' '.join(text.split('\n' + heading + '\n', 1)[1].split('\n## ', 1)[0].split())
+        source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
+        for prefix in ('Not posted:', 'Not read:', 'Not closed:'):
+            self.assertIn(f'`{prefix}`', flat)
+            self.assertIn(f"'{prefix} ", source)
 
     def test_only_the_reading_commands_are_pre_approved(self):
         text = read(SKILL, 'SKILL.md')
         head, body = text.split('\n---\n', 1)
         rules = re.findall(r'^  - (.*)$', head, re.M)  # allowed-tools is the frontmatter's only list
         prefix = 'Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/tickets.py '
-        commands = ['--list', '--answers', '--answers --all', '--answers --peek', '--check', '--setup',
-                    '--sources-template', '--sources']
+        commands = ['--list', '--answers', '--answers --all', '--answers --peek', '--talk', '--talk --all',
+                    '--talk --peek', '--check', '--setup', '--sources-template', '--sources']
         self.assertEqual(sorted(rules), sorted(f'{prefix}{command})' for command in commands))
         loaded = re.search(r'^' + re.escape(chr(33) + chr(96)) + r'(.*)' + chr(96) + r'$', body, re.M)
         self.assertIsNotNone(loaded)

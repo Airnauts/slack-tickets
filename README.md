@@ -11,6 +11,8 @@ it too.
   is new.
 - When a new document from the client contradicts an earlier one, Claude proposes a ticket for each conflict.
 - A decision we make after a ticket is posted is added to that ticket's thread, so the thread stays the record.
+- With the token set, Claude also answers ordinary conversation in the channel, as the app and on your go, and can
+  check the channel on a schedule for new replies and for threads that may be waiting on us.
 
 The skill is `/slack-tickets:ticket`. Claude also uses it on its own when a question for the client comes up. Each
 time the skill loads in Claude Code it reads the list of open tickets from Slack, so Claude knows what is already
@@ -99,10 +101,34 @@ reads everything and starts over.
 A ticket posted from a person's account, not by an app, is marked so in `--list` and `--answers`: anyone
 in the channel can post a message shaped like a ticket.
 
-When you ask Claude to answer an ordinary message or thread in the tickets channel, it reads it, shows you the reply
-and the message it answers, and on your go sends it through the Slack connector under your own name. In a channel
-shared with another organization it creates a draft instead, for you to send. Without a connector it gives you the text
-to paste. The script itself only replies in ticket threads.
+When you ask Claude to answer an ordinary message or thread in the tickets channel, it finds it with
+`tickets.py --talk --all`, writes the reply, and shows it with the message it answers in a dry run. On your go the
+script posts it in that thread as the Tickets app. The reply starts with your name (`*Reply* (Jo Tester): ...`), since
+otherwise the client sees only the app's. Without a token, Claude does the same through the Slack connector under your
+own name; in a channel shared with another organization the connector can only create a draft, for you to send.
+Without a connector it gives you the text to paste. `--talk` reads only the last two weeks: a thread started before
+that is not seen, even when someone replies in it.
+
+## Watching the channel
+
+Ask Claude to check the tickets channel, or call the skill with `check`: `/slack-tickets:ticket check`. It runs
+`tickets.py --answers` and `tickets.py --talk` and reports new replies on tickets, then the threads whose last word
+came from outside the app's workspace or from someone Slack did not place, each with a proposed reply built from what
+the project shows, or with what Claude needs from you. A check with nothing new says so in one line. It never posts,
+replies or closes anything: each reply needs your go after you have seen its text. A go is yours, typed after you saw
+the text, for one reply at a time: Claude declines a standing "answer these as they come in". In Claude Code the dry
+run and the post each ask you too, unless your own settings already allow them. A reply posts as soon as you approve
+it, with no draft to send by hand, so if your settings allow every `python3` command, nothing else asks before a post.
+To keep an ask, add `Bash(python3 *tickets.py* --post*)` under `permissions.ask` in your own settings; an ask rule wins
+over a broader allow rule. The rule catches the usual spelling of a post only, so treat it as a second look, not a lock,
+and add one for `--close` too. A check marks what it reports as shown; if nobody read that report,
+`tickets.py --answers --all` and `tickets.py --talk --all` show it again.
+
+To repeat it in Claude Code, for example every 30 minutes: `/loop 30m /slack-tickets:ticket check`. The loop runs only
+while that session is open, and ends after 30 days. Another agent runs the same check from its own scheduler. Without a
+token the check reads through the Slack connector, which may ask for each read and remembers nothing between sessions.
+When the project has no channel set, every command names it with `--channel=<id>` and so asks each time, unless your
+own settings allow it; set `SLACK_TICKETS_CHANNEL` (the setup's last step) for a check that runs without asking.
 
 ## The script
 
@@ -118,20 +144,24 @@ python3 skills/ticket/scripts/tickets.py batch.json            dry run
 python3 skills/ticket/scripts/tickets.py batch.json --post     post the batch
 python3 skills/ticket/scripts/tickets.py --answers             new replies since the last check
 python3 skills/ticket/scripts/tickets.py --answers --all       every ticket with every reply
-python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt our own update in a ticket's thread (dry run; add --post)
+python3 skills/ticket/scripts/tickets.py --talk                threads that are not tickets, new since the last check
+python3 skills/ticket/scripts/tickets.py --talk --all          every such thread of the last two weeks (the newest ten)
+python3 skills/ticket/scripts/tickets.py --thread <ts>         one thread in full
+python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt a reply in a ticket's or any other thread (dry run; add --post)
 python3 skills/ticket/scripts/tickets.py --close <ts>          mark a ticket closed
 python3 skills/ticket/scripts/tickets.py --list --channel=C0123456789   a channel for one run, when none is set
 ```
 
 In Claude Code the skill lets only the commands that post nothing to Slack run without asking: `--list`,
-`--answers`, `--check`, `--setup`, `--sources-template` and `--sources`. A dry run, a post, a reply, a close, and
-anything with `--channel=<id>` ask you first. When Claude Code asks, answer yes for that one command. "Don't ask
-again" saves a rule that covers every `tickets.py` command, a post included. Your own permission rules come before the
-skill's: a rule of yours that allows every `python3` command makes all of them run without asking.
+`--answers`, `--talk`, `--check`, `--setup`, `--sources-template` and `--sources`. A dry run, a post, a reply, a close,
+`--thread <ts>`, and anything with `--channel=<id>` ask you first. When Claude Code asks, answer yes for that one
+command. "Don't ask again" saves a rule that covers every `tickets.py` command, a post included. Your own permission
+rules come before the skill's: a rule of yours that allows every `python3` command makes all of them run without
+asking.
 
-It needs Python 3 and nothing else. It remembers which replies and hints it has shown, and where the oldest open ticket
-was, in `.slack-tickets/state.json` in the project, a folder it creates and keeps out of git. Git worktrees share the
-main checkout's file.
+It needs Python 3 and nothing else. It remembers which replies, hints and threads it has shown, which threads still had
+the last word from outside, and where the oldest open ticket was, in `.slack-tickets/state.json` in the project, a
+folder it creates and keeps out of git. Git worktrees share the main checkout's file.
 
 An agent whose sandbox may not write to the main checkout keeps its own copy in its worktree, so a reply repeats once
 per worktree at most. To share it, add the main checkout's `.slack-tickets` folder to the folders the sandbox may
@@ -157,6 +187,8 @@ They never call Slack. A run that checks whether an agent follows the skill cost
 
 `tests/description/` checks whether the skill's description gets it called: a set of prompts and a runner that starts
 real sessions, so it is run by hand. See `tests/description/README.md` before changing the description.
+
+The decisions behind the design are in `ADR.md`.
 
 ## License
 
