@@ -592,6 +592,11 @@ def thread_size(top, fallback):
     return top['reply_count'] if isinstance(top.get('reply_count'), int) else fallback
 
 
+def through_app(message, side):
+    """A person's message that another app sent for them."""
+    return bool(message.get('user') and message.get('bot_id') and side not in (THIS_APP, AN_APP))
+
+
 class People:
     """Names and sides of the people in the channel. Names are kept in the state; users.info is asked once per run."""
 
@@ -626,7 +631,7 @@ class People:
         """The side and the name for a script line: a name cannot carry the marks of a field of the line."""
         name = ' '.join(re.sub(r'[|\[\]:]', ' ', self.name(message.get('user'))).split()) or 'someone'
         side = self.side(message)
-        through = ' (through an app)' if message.get('user') and message.get('bot_id') and side not in (THIS_APP, AN_APP) else ''
+        through = ' (through an app)' if through_app(message, side) else ''
         return f'{side}: {cut(name, FIELD_LENGTH)}{through}'
 
     def ours(self, message):
@@ -664,7 +669,7 @@ class People:
 def listing(json_form=False):
     """One line per open ticket, or one JSON document. Claude Code loads it into the skill's text, so it never exits with an error."""
     if json_form:
-        run_json('list', lambda: list_data(True), list_json, never_fail=True)
+        run_json('list', list_data, list_json, never_fail=True)
         return
     try:
         lines = list_lines()
@@ -681,7 +686,7 @@ def listing(json_form=False):
             pass
 
 
-def list_data(json_form=False):
+def list_data():
     """What --list shows, for either form. Raises as any reading command does; listing() catches it. The token's own ids
     are only what the check marks already asked for: --list asks Slack for nothing else."""
     channel, tok, name = channel_id(), token(), state_name()
@@ -689,7 +694,7 @@ def list_data(json_form=False):
     messages, since = read_from(channel, tok, state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
     own = asker(tok)
-    is_closed = closer(tok, own if json_form else None)
+    is_closed = closer(tok, own)
     still_open = [t for t in tickets if not is_closed(t)]
     return {'channel': channel, 'tok': tok, 'name': name, 'state': state, 'messages': messages, 'since': since, 'open': still_open,
             'own': own(ask=False) or {}}
@@ -715,7 +720,6 @@ def ticket_fields(t):
 
 
 def short_level(level):
-    """An urgency without its emoji codes, cut."""
     return cut(re.sub(r':[a-z_]+:', '', level).strip() or level, FIELD_LENGTH)
 
 
@@ -847,6 +851,11 @@ def identity(tok, found=None):
     return {found[key] for key in ('user_id', 'bot_id') if key in found}
 
 
+def check_marks(ticket):
+    """Who put a check mark on a ticket."""
+    return {u for r in ticket.get('reactions') or [] if r.get('name') == CLOSED for u in r.get('users') or []}
+
+
 def closer(tok, own=None):
     """A test for a closed ticket: a check mark from its author or from this token, whose ids are asked for once and
     only when a check mark comes from someone else. own, when given, is an asker() to share that one call with."""
@@ -854,7 +863,7 @@ def closer(tok, own=None):
 
     def is_closed(ticket):
         nonlocal me
-        users = {u for r in ticket.get('reactions') or [] if r.get('name') == CLOSED for u in r.get('users') or []}
+        users = check_marks(ticket)
         if not users or ticket.get('user') in users:
             return bool(users)
         if me is None:
@@ -955,7 +964,7 @@ def reopen(ts):
             raise
         removed = False
     me = identity(tok)
-    marks = {u for r in ticket.get('reactions') or [] if r.get('name') == CLOSED for u in r.get('users') or []}
+    marks = check_marks(ticket)
     author = ticket.get('user')
     ours = f"Took this app's check mark off {ts}." if removed else f"This app's check mark was not on {ts}."
     if not me:  # Slack did not say whose token this is, so the author's check mark cannot be told from ours
@@ -988,7 +997,7 @@ def answers_data(flags, json_form=False):
     show_all, peek = '--all' in flags, '--peek' in flags
     messages, since = read_from(channel, tok, '' if show_all else state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
-    is_closed = closer(tok, own if json_form else None)
+    is_closed = closer(tok, own)
 
     open_count, shown = 0, []
     for ticket in tickets:
@@ -1083,7 +1092,6 @@ def run_json(command, gather, render, keep=False, never_fail=False):
     """A reading command as one JSON document on stdout and nothing else. A stop becomes an error document and exit code
     1, except for --list, which never fails. What was shown is remembered after the document is out, as in the prose,
     and a note about that goes to stderr."""
-    found = None
     try:
         found = gather()
         doc = render(found)
@@ -1110,7 +1118,6 @@ def run_json(command, gather, render, keep=False, never_fail=False):
 
 
 def text_id(value):
-    """A Slack id or timestamp as JSON carries it: a string, or None."""
     return value if isinstance(value, str) and value else None
 
 
@@ -1160,10 +1167,8 @@ def ticket_json(t, posted_by, seen, closed, link):
 
 
 def sided_json(item, people):
-    """A message of --talk or --thread: message_json() with where it came from."""
     message, side = item['message'], item['side']
-    through = bool(message.get('user') and message.get('bot_id') and side not in (THIS_APP, AN_APP))
-    return dict(message_json(message, people, item['text'], item['name']), side=side, through_app=through)
+    return dict(message_json(message, people, item['text'], item['name']), side=side, through_app=through_app(message, side))
 
 
 def list_json(found):
@@ -1314,7 +1319,6 @@ def talk_data(flags, json_form=False):
 
 
 def talk_lines(block):
-    """The prose of one thread of --talk."""
     top, first, side = block['top'], block['first'], block['side']
     hint = f' | may answer the ticket {block["hint"]}' if block['hint'] else ''
     lines = [f'[last word {side}] ts {top["ts"]} | thread {block["total"]}{hint} | {when(top["ts"])} | {first["who"]}',
