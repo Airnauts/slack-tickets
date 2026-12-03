@@ -10,7 +10,7 @@ import re
 import os
 import unittest
 
-from helpers import CHANNEL, run_cli
+from helpers import CHANNEL, ROOT, run_cli
 from test_conversation import (ASK, HIDDEN, KIM, OLD, OTHER_APP, OWN, STATE, THEIRS, ConversationTestCase, at,
                                ours)
 from test_list_answers import ANN, APP, BEN, BOT, CLOSED_BY_US, STRANGERS, T1, T2, T3, said, ticket, top
@@ -657,6 +657,38 @@ class ThreadJsonTests(JsonTestCase):
         for argv in (('--talk', '--json'), ('--talk', '--json', '--state=w'), ('--thread', ASK, '--json')):
             with self.subTest(argv=argv):
                 self.assertEqual(json.loads(self.run_main(*argv).out)['version'], 1)
+
+
+class DocumentedTests(JsonTestCase):
+    """docs/json.md is the contract's other half: it cannot fall behind SCHEMA."""
+
+    def document_text(self):
+        with open(os.path.join(ROOT, 'docs', 'json.md'), encoding='utf-8') as source:
+            return source.read()
+
+    def names(self, schema):
+        if isinstance(schema, dict):
+            return set(schema).union(*(self.names(part) for part in schema.values()))
+        return self.names(schema[0]) if isinstance(schema, list) else set()
+
+    def test_every_field_of_the_contract_is_named_in_the_document(self):
+        text = self.document_text()
+        for command, schema in SCHEMA.items():
+            for name in sorted(self.names(schema)):
+                with self.subTest(command=command, field=name):
+                    self.assertTrue(f'`{name}`' in text, f'{name} is not named in docs/json.md')
+
+    def test_every_example_in_the_document_matches_the_contract(self):
+        examples = re.findall(r'(?:^    .*\n)+', self.document_text(), re.M)
+        commands = set()
+        for example in examples:
+            doc = json.loads(' '.join(line.strip() for line in example.splitlines()))
+            command = 'error' if 'error' in doc else doc['command']
+            commands.add(command)
+            with self.subTest(command=command):
+                self.assertTrue(example.isascii())
+                self.matches(doc, command)
+        self.assertEqual(commands, set(SCHEMA))
 
 
 if __name__ == '__main__':

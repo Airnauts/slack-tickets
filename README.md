@@ -85,6 +85,10 @@ A ticket is closed by a check mark from its author or from the app's own token. 
 "seen" for example, leaves it open. A ticket the app posted and a person closed by hand from their own account shows as
 open again; Claude tells you, and closes it with `tickets.py --close <ts>` on your go.
 
+A closed ticket's thread can still get replies, and `--answers` shows them. When a client asks something new there,
+Claude tells you, and on your go reopens the ticket with `tickets.py --reopen <ts>` or proposes a new one. `--reopen`
+takes off only the app's check mark; a check mark that the ticket's author added stays until they take it off.
+
 When a client answers in the channel instead of the thread, `--answers` shows the first three messages that other
 people posted after an unanswered ticket and before the next one, each shown once, marked as not in its thread. An
 answer posted after three other messages is not shown; the ticket stays at no reply yet. Claude treats what is shown as
@@ -95,8 +99,8 @@ the answer in its thread. Tickets in a channel of their own do not change.
 
 After the first `tickets.py --answers`, the script reads the channel from the oldest ticket that was open at the last
 check, and never less than the last two weeks. It cannot see a ticket closed before that and opened again by removing
-its check mark, or a reply added to a ticket that was closed more than two weeks ago. `tickets.py --answers --all`
-reads everything and starts over.
+its check mark in Slack, or a reply added to a ticket that was closed more than two weeks ago. A ticket opened again
+with `tickets.py --reopen <ts>` is read again at once. `tickets.py --answers --all` reads everything and starts over.
 
 A ticket posted from a person's account, not by an app, is marked so in `--list` and `--answers`: anyone
 in the channel can post a message shaped like a ticket.
@@ -149,15 +153,17 @@ python3 skills/ticket/scripts/tickets.py --talk --all          every such thread
 python3 skills/ticket/scripts/tickets.py --thread <ts>         one thread in full
 python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt a reply in a ticket's or any other thread (dry run; add --post)
 python3 skills/ticket/scripts/tickets.py --close <ts>          mark a ticket closed
+python3 skills/ticket/scripts/tickets.py --reopen <ts>         take the app's check mark off a ticket
+python3 skills/ticket/scripts/tickets.py --answers --json      a reading command as one JSON document, for tools
 python3 skills/ticket/scripts/tickets.py --list --channel=C0123456789   a channel for one run, when none is set
 ```
 
 In Claude Code the skill lets only the commands that post nothing to Slack run without asking: `--list`,
 `--answers`, `--talk`, `--check`, `--setup`, `--sources-template` and `--sources`. A dry run, a post, a reply, a close,
-`--thread <ts>`, and anything with `--channel=<id>` ask you first. When Claude Code asks, answer yes for that one
-command. "Don't ask again" saves a rule that covers every `tickets.py` command, a post included. Your own permission
-rules come before the skill's: a rule of yours that allows every `python3` command makes all of them run without
-asking.
+a reopen, `--thread <ts>`, every `--json` form, and anything with `--channel=<id>` or `--state=<name>` ask you first.
+When Claude Code asks, answer yes for that one command. "Don't ask again" saves a rule that covers every `tickets.py`
+command, a post included. Your own permission rules come before the skill's: a rule of yours that allows every
+`python3` command makes all of them run without asking.
 
 It needs Python 3 and nothing else. It remembers which replies, hints and threads it has shown, which threads still had
 the last word from outside, and where the oldest open ticket was, in `.slack-tickets/state.json` in the project, a
@@ -166,6 +172,32 @@ folder it creates and keeps out of git. Git worktrees share the main checkout's 
 An agent whose sandbox may not write to the main checkout keeps its own copy in its worktree, so a reply repeats once
 per worktree at most. To share it, add the main checkout's `.slack-tickets` folder to the folders the sandbox may
 write.
+
+## For tools that wrap the script
+
+The plain output is for people and agents, and an update may add text to it. A tool that parses the output uses
+`--json`: `--list`, `--answers`, `--talk` and `--thread <ts>` then print one JSON document and nothing else on stdout,
+with `"version": 1` and the channel. Within a version, fields are only added, so a tool ignores fields it does not
+know; a change that would break a tool gets a new version. Every text from Slack is cleaned as in the plain output, and
+`--talk` keeps its limits. A command that stops prints `{"version": 1, "command": "...", "error": "..."}` and exits 1;
+`--list --json` always exits 0. Each message says whether this app posted it (`this_app`), and each ticket and thread
+has its `permalink`. `--list` asks Slack for nothing extra, so there `this_app`, the poster's name and `permalink` are
+normally `null`: take them from `--answers --json`. The fields are in [`docs/json.md`](docs/json.md).
+
+What `--answers` and `--talk` have shown is shared by every session of the project, so one session's check hides news
+from another. A tool that watches the channel keeps its own: set `SLACK_TICKETS_STATE=<name>` where the watching
+session or program starts, or add `--state=<name>` to one command. Do not set it in the project's settings, which every
+session reads. The name is up to 32 lowercase letters, digits and hyphens. That state is
+`.slack-tickets/state-<name>.json`, beside the shared file and kept by the same rules, and it is read and written on
+its own. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`.
+
+A watcher started with `SLACK_TICKETS_STATE=watcher` checks every 30 minutes with:
+
+    python3 skills/ticket/scripts/tickets.py --answers --json
+    python3 skills/ticket/scripts/tickets.py --talk --json
+
+When nothing is new, the two make three calls to Slack together. A tool runs them itself as subprocesses, and no
+permission prompt stands in the way. In Claude Code an agent that runs a `--json` form by hand is asked first.
 
 ## Developing
 

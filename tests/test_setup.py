@@ -12,6 +12,8 @@ import tempfile
 import unittest
 
 from helpers import CHANNEL, OTHER_CHANNEL, PLEASE, ROOT, SCRIPT, TicketsTestCase, run_cli, tickets
+from test_conversation import ConversationTestCase
+from test_list_answers import ANN, T1, said, ticket
 from test_state import git, make_repo
 
 SKILL = os.path.join(ROOT, 'skills', 'ticket')
@@ -377,6 +379,22 @@ class SkillFileTests(unittest.TestCase):
             self.assertIn(f'`{prefix}`', flat)
             self.assertIn(f"'{prefix} ", source)
 
+    def test_the_script_section_names_the_reopen_refusal(self):
+        text = read(SKILL, 'SKILL.md')
+        flat = ' '.join(text.split('\n## The script\n', 1)[1].split('\n## ', 1)[0].split())
+        source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
+        self.assertIn('`Not reopened:`', flat)
+        self.assertIn("'Not reopened: ", source)
+
+    def test_the_reopen_lines_the_skill_keys_on_are_printed_by_the_script(self):
+        text = read(SKILL, 'SKILL.md')
+        source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
+        self.assertIn("Still closed by its author's check mark", text)
+        self.assertIn("Still closed by its author's check mark", source)
+        checking = text.split('\n## Checking for answers\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('tickets.py --reopen <ts>', checking)
+        self.assertIn("A closed ticket's thread still gets replies", ' '.join(checking.split()))
+
     def test_only_the_reading_commands_are_pre_approved(self):
         text = read(SKILL, 'SKILL.md')
         head, body = text.split('\n---\n', 1)
@@ -412,6 +430,19 @@ class SkillFileTests(unittest.TestCase):
             elif in_bot:
                 break
         self.assertEqual(scopes, {'chat:write', 'groups:history', 'channels:history', 'users:read', 'reactions:write'})
+
+
+class PreApprovedCommandTests(ConversationTestCase):
+    def test_every_pre_approved_exact_command_still_runs_and_none_is_a_json_form(self):
+        head = read(SKILL, 'SKILL.md').split('\n---\n', 1)[0]
+        prefix = 'Bash(python3 ${CLAUDE_SKILL_DIR}/scripts/tickets.py '
+        commands = [rule[len(prefix):-1] for rule in re.findall(r'^  - (.*)$', head, re.M)]
+        self.assertTrue(commands and not [c for c in commands if '--json' in c or '--reopen' in c])
+        self.add(ticket(T1), said('1700000100.000100', ANN, 'Yes, Friday.'))
+        self.add(said('1700003000.000100', ANN, 'Which export formats?'))
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNone(self.run_main(*command.split()).code)
 
 
 if __name__ == '__main__':
