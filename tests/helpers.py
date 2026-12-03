@@ -138,6 +138,7 @@ class TicketsTestCase(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop('SLACK_TICKETS_CHANNEL', None)
         os.environ.pop('SLACK_TICKETS_TOKEN', None)
+        os.environ.pop('SLACK_TICKETS_STATE', None)
         # A scratch folder is never part of a repository that happens to hold the temporary folder.
         self.git_ceiling = os.path.dirname(self.tmp)
         clean_git_environment(self.git_ceiling)

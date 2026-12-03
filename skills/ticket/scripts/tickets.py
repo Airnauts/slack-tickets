@@ -19,12 +19,15 @@
   tickets.py --sources-template    prints the template for the register of client documents
   tickets.py --sources             prints the register of client documents, if there is one
   tickets.py ... --channel=<id>    with any command: the channel for this run, when the project has none set
+  tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
   SLACK_TICKETS_CHANNEL   the channel's id, for example C0123456789
   SLACK_TICKETS_TOKEN     the Slack app's bot token (xoxb-...)
 Without SLACK_TICKETS_TOKEN the token is read from the macOS Keychain, service "slack-tickets"
 (store it with: security add-generic-password -U -s slack-tickets -a slack -w).
+A tool that checks the channel on its own may set a third, SLACK_TICKETS_STATE, to a name of up to 32 lowercase
+letters, digits and hyphens: what it was shown is then kept in .slack-tickets/state-<name>.json, apart from the rest.
 
 batch.json: {"tickets": [{"id": "refund-wording", "top": "...", "details": "..."}]}
 Texts are Slack mrkdwn: *bold* with single asterisks (the question and each label), one line per field,
@@ -65,6 +68,9 @@ LABEL = re.compile(r'\*[^*\n]+\* \([^()\n]*[^\s()][^()\n]*\):').match
 # An underscore may stand beside the word (_@here_ is italic), a letter or digit before it makes an address.
 BROADCAST = re.compile(r'(?<![^\W_])@(channel|here|everyone|group)(?![^\W_])', re.I).search
 LINK = re.compile(r'<([a-z][a-z0-9+.-]*:[^|>\s]*)(?:\|[^>]*)?>|(https?://[^\s<>|]+)', re.I).finditer
+STATE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}').fullmatch
+ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--reply',
+         '--close')  # the order main() runs them in
 FLAGS = frozenset(('--list', '--answers', '--all', '--peek', '--talk', '--thread', '--reply', '--close', '--post', '--check', '--setup',
                    '--sources', '--sources-template'))
 CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
@@ -283,6 +289,27 @@ def state_paths():
     return [os.path.join(root, '.slack-tickets', 'state.json') for root in roots]
 
 
+def state_name():
+    """The caller's own state, or '' for the shared one: SLACK_TICKETS_STATE, or --state=<name> when that names no other."""
+    value = os.environ.get('SLACK_TICKETS_STATE', '').strip()
+    named = {a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--state=')}
+    if value and not STATE_NAME(value):  # never printed, as with the channel
+        sys.exit('SLACK_TICKETS_STATE is set, but not to a state name (up to 32 lowercase letters, digits and hyphens). '
+                 'Correct it where it is set.')
+    if not all(STATE_NAME(name) for name in named):
+        sys.exit('--state=<name> takes a state name: up to 32 lowercase letters, digits and hyphens.')
+    names = (named | {value}) - {''}
+    if len(names) > 1:
+        sys.exit('--state names one state, and only when SLACK_TICKETS_STATE is not set to another.')
+    return next(iter(names), '')
+
+
+def state_files(name=''):
+    """The places of one state, in state_paths()'s order: state.json, or state-<name>.json for a caller's own."""
+    paths = state_paths()
+    return paths if not name else [os.path.join(os.path.dirname(path), f'state-{name}.json') for path in paths]
+
+
 def state_path():
     """The shared file: the first of state_paths()."""
     return state_paths()[0]
@@ -303,7 +330,7 @@ def git_exit(folder, *args):
 
 def tracked(path):
     """True when git tracks the state file: a file that arrives with a branch, never the script's own."""
-    return git_exit(os.path.dirname(os.path.dirname(path)), 'ls-files', '--error-unmatch', '--', '.slack-tickets/state.json') == 0
+    return git_exit(os.path.dirname(os.path.dirname(path)), 'ls-files', '--error-unmatch', '--', '.slack-tickets/' + os.path.basename(path)) == 0
 
 
 def believable(last):
@@ -326,14 +353,14 @@ def read_state(path):
     return dict(times, names=names, bounds=bounds)
 
 
-def recall():
-    """What --answers remembered, read as something a stranger could have put in the project, from every place
+def recall(name=''):
+    """What --answers remembered in one state, read as something a stranger could have put in the project, from every place
     state_paths() names: the later timestamp per reply, hint or waiting thread wins, the first name per user stays, the earliest
     bound of each channel wins (an odd one means reading all of that channel). A missing, unreadable, linked, tracked or oddly shaped file
     counts as nothing remembered. Never raises."""
     seen, hinted, waiting, names, bounds = {}, {}, {}, {}, {}
     try:
-        paths = state_paths()
+        paths = state_files(name)
     except Exception:  # whatever the surroundings are, --list must still load with the skill
         paths = []
     for path in paths:
@@ -364,15 +391,16 @@ def write_state(path, state):
             out.write('*\n')
     except FileExistsError:
         pass
-    if git_exit(os.path.dirname(folder), 'check-ignore', '-q', '--', '.slack-tickets/state.json') == 1:
+    if git_exit(os.path.dirname(folder), 'check-ignore', '-q', '--', '.slack-tickets/' + os.path.basename(path)) == 1:
         raise OSError(0, 'git would not ignore it')
     save(path, state)
 
 
-def remember(state):
-    """Saves what was shown. A folder that cannot be written costs a repeat next time, not the answers just printed."""
+def remember(state, name=''):
+    """Saves what was shown, in the caller's state. A folder that cannot be written costs a repeat next time, not the
+    answers just printed."""
     try:
-        paths = state_paths()
+        paths = state_files(name)
     except OSError as error:  # the current folder may be gone
         print(f'What was shown could not be remembered ({error.strerror}). The same replies will show as new next time.')
         return
@@ -645,20 +673,21 @@ def listing():
 
 def list_data():
     """What --list shows. Raises as any reading command does; listing() catches it."""
-    channel, tok = channel_id(), token()
-    state = recall()
+    channel, tok, name = channel_id(), token(), state_name()
+    state = recall(name)
     messages, since = read_from(channel, tok, state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
     is_closed = closer(tok)
     still_open = [t for t in tickets if not is_closed(t)]
-    return {'channel': channel, 'tok': tok, 'state': state, 'messages': messages, 'since': since, 'open': still_open}
+    return {'channel': channel, 'tok': tok, 'name': name, 'state': state, 'messages': messages, 'since': since, 'open': still_open}
 
 
 def list_lines():
     found = list_data()
     since = found['since']
     read = f', read from {datetime.datetime.fromtimestamp(float(since)).strftime("%b %d")} on' if since else ''
-    lines = [f'Channel {found["channel"]}: {len(found["open"])} open{read}. Open tickets, oldest first:']
+    named = f', state {found["name"]}' if found['name'] else ''
+    lines = [f'Channel {found["channel"]}{named}: {len(found["open"])} open{read}. Open tickets, oldest first:']
     return (lines + [ticket_line(t, found['state']['seen']) for t in found['open']]
             + lookalikes(found['messages']) + conversation(found['messages']))
 
@@ -852,8 +881,8 @@ def close(ts):
 def answers_data(flags):
     """What --answers shows, and the state to remember after it. Every lookup is made here, in the order the lines
     print, so they are the same whatever prints them."""
-    channel, tok = channel_id(), token()
-    state = recall()
+    channel, tok, name = channel_id(), token(), state_name()
+    state = recall(name)
     names, seen = state.setdefault('names', {}), state.setdefault('seen', {})
     hinted = state.setdefault('hinted', {})
     before = dict(seen)
@@ -895,7 +924,7 @@ def answers_data(flags):
         newest, kept = bound(tickets, is_closed), state['oldest_open'].get(channel, '')
         if not show_all or not kept or (newest and float(newest) < float(kept)) or all(t['ts'] != kept for t in tickets):
             state['oldest_open'][channel] = newest
-    return {'channel': channel, 'state': state, 'before': before, 'people': people, 'messages': messages, 'since': since,
+    return {'channel': channel, 'name': name, 'state': state, 'before': before, 'people': people, 'messages': messages, 'since': since,
             'shown': shown, 'open': open_count, 'all': show_all, 'peek': peek}
 
 
@@ -926,7 +955,7 @@ def answers_prose(found):
 def answers(flags):
     found = answers_data(flags)
     answers_prose(found)
-    remember(found['state'])
+    remember(found['state'], found['name'])
 
 
 def entry(people, message, shape):
@@ -943,8 +972,8 @@ def talk_text(text):
 
 def talk_data(flags):
     """What --talk shows, and the state to remember after it. Every lookup is made here, in the order the lines print."""
-    channel, tok = channel_id(), token()
-    state = recall()
+    channel, tok, name = channel_id(), token(), state_name()
+    state = recall(name)
     seen, waiting = state['seen'], state['waiting']
     show_all, keep = '--all' in flags, not ({'--all', '--peek'} & flags)
     cutoff = time.time() - WINDOW_DAYS * 86400
@@ -1027,7 +1056,7 @@ def talk_data(flags):
         gone = [ts for ts, last in waiting.items() if float(last) < cutoff or (TIMESTAMP(ts) and float(ts) < cutoff)]
         for ts in gone:
             del waiting[ts]
-    return {'channel': channel, 'state': state, 'people': people, 'all': show_all, 'peek': '--peek' in flags,
+    return {'channel': channel, 'name': name, 'state': state, 'people': people, 'all': show_all, 'peek': '--peek' in flags,
             'blocks': blocks, 'left': left, 'open_ended': open_ended, 'still': still, 'gone': gone,
             'named': [ts for ts in gone if TIMESTAMP(ts)][:10]}
 
@@ -1076,7 +1105,7 @@ def talk(flags):
     TALK_THREADS are printed and TALK_READS read per run, each marked by where its last word came from."""
     found = talk_data(flags)
     talk_prose(found)
-    remember(found['state'])
+    remember(found['state'], found['name'])
 
 
 def thread_data(ts):
@@ -1117,7 +1146,10 @@ def show_thread(ts):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     flags = {a for a in sys.argv[1:] if a.startswith('--')}
-    if any(flag not in FLAGS and not flag.startswith('--channel=') for flag in flags):
+    if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=')) for flag in flags):
+        sys.exit(__doc__)
+    command = next((flag for flag in ORDER if flag in flags), None)
+    if any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'):
         sys.exit(__doc__)
     if '--setup' in flags:
         setup()
