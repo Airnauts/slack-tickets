@@ -19,6 +19,7 @@
   tickets.py --sources-template    prints the template for the register of client documents
   tickets.py --sources             prints the register of client documents, if there is one
   tickets.py ... --channel=<id>    with any command: the channel for this run, when the project has none set
+  tickets.py ... --json            with --list or --answers: one JSON document, the form for tools
   tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
@@ -69,10 +70,13 @@ LABEL = re.compile(r'\*[^*\n]+\* \([^()\n]*[^\s()][^()\n]*\):').match
 BROADCAST = re.compile(r'(?<![^\W_])@(channel|here|everyone|group)(?![^\W_])', re.I).search
 LINK = re.compile(r'<([a-z][a-z0-9+.-]*:[^|>\s]*)(?:\|[^>]*)?>|(https?://[^\s<>|]+)', re.I).finditer
 STATE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}').fullmatch
+WORKSPACE = re.compile(r'https://[A-Za-z0-9.-]{1,253}/').fullmatch  # auth.test's url, which is printed: a plain host and nothing else
+JSON_VERSION = 1
+FILES_LISTED = 10  # file names per message in JSON
 ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--reply',
          '--close')  # the order main() runs them in
 FLAGS = frozenset(('--list', '--answers', '--all', '--peek', '--talk', '--thread', '--reply', '--close', '--post', '--check', '--setup',
-                   '--sources', '--sources-template'))
+                   '--sources', '--sources-template', '--json'))
 CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 LINE_BREAKS = re.compile(r'[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]')
 # Not Cn (unassigned): an old Python's tables would take a new emoji for one.
@@ -396,14 +400,14 @@ def write_state(path, state):
     save(path, state)
 
 
-def remember(state, name=''):
+def remember(state, name='', say=print):
     """Saves what was shown, in the caller's state. A folder that cannot be written costs a repeat next time, not the
-    answers just printed."""
+    answers just printed. Returns whether it was written somewhere."""
     try:
         paths = state_files(name)
     except OSError as error:  # the current folder may be gone
-        print(f'What was shown could not be remembered ({error.strerror}). The same replies will show as new next time.')
-        return
+        say(f'What was shown could not be remembered ({error.strerror}). The same replies will show as new next time.')
+        return False
     failed = []
     for path in paths:
         try:
@@ -412,10 +416,11 @@ def remember(state, name=''):
             failed.append((path, error.strerror))
             continue
         if failed:
-            print(f'Remembered in this checkout only ({path}). The shared file could not be used ({failed[0][0]}: {failed[0][1]}).')
-        return
+            say(f'Remembered in this checkout only ({path}). The shared file could not be used ({failed[0][0]}: {failed[0][1]}).')
+        return True
     tried = '; '.join(f'{path}: {reason}' for path, reason in failed)
-    print(f'What was shown could not be remembered ({tried}). The same replies will show as new next time.')
+    say(f'What was shown could not be remembered ({tried}). The same replies will show as new next time.')
+    return False
 
 
 def problems(tickets):
@@ -654,8 +659,11 @@ class People:
         return INSIDE if home == team else OUTSIDE if home else UNKNOWN
 
 
-def listing():
-    """One line per open ticket. Claude Code loads it into the skill's text, so it never exits with an error."""
+def listing(json_form=False):
+    """One line per open ticket, or one JSON document. Claude Code loads it into the skill's text, so it never exits with an error."""
+    if json_form:
+        run_json('list', lambda: list_data(True), list_json, never_fail=True)
+        return
     try:
         lines = list_lines()
     except SystemExit as stop:
@@ -671,15 +679,18 @@ def listing():
             pass
 
 
-def list_data():
-    """What --list shows. Raises as any reading command does; listing() catches it."""
+def list_data(json_form=False):
+    """What --list shows, for either form. Raises as any reading command does; listing() catches it. The token's own ids
+    are only what the check marks already asked for: --list asks Slack for nothing else."""
     channel, tok, name = channel_id(), token(), state_name()
     state = recall(name)
     messages, since = read_from(channel, tok, state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
-    is_closed = closer(tok)
+    own = asker(tok)
+    is_closed = closer(tok, own if json_form else None)
     still_open = [t for t in tickets if not is_closed(t)]
-    return {'channel': channel, 'tok': tok, 'name': name, 'state': state, 'messages': messages, 'since': since, 'open': still_open}
+    return {'channel': channel, 'tok': tok, 'name': name, 'state': state, 'messages': messages, 'since': since, 'open': still_open,
+            'own': own(ask=False) or {}}
 
 
 def list_lines():
@@ -807,23 +818,36 @@ def same_author(one, other):
 
 
 def us(tok):
-    """The token's own user, bot and workspace ids from auth.test; none when Slack does not say."""
+    """The token's own user, bot and workspace ids and the workspace's address from auth.test; none when Slack does not say."""
     try:
         who = call('auth.test', tok)
-        return {key: who[key] for key in ('user_id', 'bot_id', 'team_id') if isinstance(who.get(key), str) and who[key]}
+        return {key: who[key] for key in ('user_id', 'bot_id', 'team_id', 'url') if isinstance(who.get(key), str) and who[key]}
     except (SystemExit, Exception):  # call() fails through sys.exit; --list must not fail over it, and a miss leaves a ticket open
         return {}
 
 
-def identity(tok):
-    """The token's own user and bot ids, or none when Slack does not say, so that a check mark then reads as open."""
-    own = us(tok)
-    return {own[key] for key in ('user_id', 'bot_id') if key in own}
+def asker(tok):
+    """us(tok), asked once and only when first needed, so that closer() and the JSON's own flags share one auth.test.
+    Called with ask=False it gives what was already asked, else None."""
+    found = []
+
+    def own(ask=True):
+        if ask and not found:
+            found.append(us(tok))
+        return found[0] if found else None
+    return own
 
 
-def closer(tok):
+def identity(tok, found=None):
+    """The token's own user and bot ids, from auth.test or from what it already answered; none when Slack does not say,
+    so that a check mark then reads as open."""
+    found = us(tok) if found is None else found
+    return {found[key] for key in ('user_id', 'bot_id') if key in found}
+
+
+def closer(tok, own=None):
     """A test for a closed ticket: a check mark from its author or from this token, whose ids are asked for once and
-    only when a check mark comes from someone else."""
+    only when a check mark comes from someone else. own, when given, is an asker() to share that one call with."""
     me = None
 
     def is_closed(ticket):
@@ -832,7 +856,7 @@ def closer(tok):
         if not users or ticket.get('user') in users:
             return bool(users)
         if me is None:
-            me = identity(tok)
+            me = identity(tok, own() if own else None)
         return bool(users & me)
     return is_closed
 
@@ -878,19 +902,20 @@ def close(ts):
     print(f'Closed {ts}.')
 
 
-def answers_data(flags):
-    """What --answers shows, and the state to remember after it. Every lookup is made here, in the order the lines
-    print, so they are the same whatever prints them."""
+def answers_data(flags, json_form=False):
+    """What --answers shows, and the state to remember after it, for either form. Every lookup is made here, the
+    prose's in the order the lines print, so both forms show the same replies under the same names."""
     channel, tok, name = channel_id(), token(), state_name()
     state = recall(name)
     names, seen = state.setdefault('names', {}), state.setdefault('seen', {})
     hinted = state.setdefault('hinted', {})
     before = dict(seen)
+    own = asker(tok)
     people = People(tok, names)
     show_all, peek = '--all' in flags, '--peek' in flags
     messages, since = read_from(channel, tok, '' if show_all else state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
-    is_closed = closer(tok)
+    is_closed = closer(tok, own if json_form else None)
 
     open_count, shown = 0, []
     for ticket in tickets:
@@ -920,6 +945,10 @@ def answers_data(flags):
             seen[ticket['ts']] = latest
             if new_hints:
                 hinted[ticket['ts']] = new_hints[-1]['ts']
+    if json_form and shown:  # after the prose's lookups: a hint shows only the names looked up before it
+        people.own = own()
+        for item in shown:
+            item['posted_by'] = poster_json(item['ticket'], people, look_up=True)
     if not peek:
         newest, kept = bound(tickets, is_closed), state['oldest_open'].get(channel, '')
         if not show_all or not kept or (newest and float(newest) < float(kept)) or all(t['ts'] != kept for t in tickets):
@@ -953,9 +982,129 @@ def answers_prose(found):
 
 
 def answers(flags):
+    if '--json' in flags:
+        run_json('answers', lambda: answers_data(flags, True), answers_json, keep=True)
+        return
     found = answers_data(flags)
     answers_prose(found)
     remember(found['state'], found['name'])
+
+
+def scrub(value):
+    """Every string of a JSON document through clean(), wherever it came from: the document may reach an agent too."""
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, list):
+        return [scrub(item) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    return value
+
+
+def document(command, doc):
+    """One JSON document of the contract, on one line and in ASCII, so no terminal can refuse a character of it."""
+    return json.dumps(scrub(dict({'version': JSON_VERSION, 'command': command}, **doc)), ensure_ascii=True)
+
+
+def run_json(command, gather, render, keep=False, never_fail=False):
+    """A reading command as one JSON document on stdout and nothing else. A stop becomes an error document and exit code
+    1, except for --list, which never fails. What was shown is remembered after the document is out, as in the prose,
+    and a note about that goes to stderr."""
+    found = None
+    try:
+        found = gather()
+        doc = render(found)
+    except SystemExit as stop:
+        found, doc = None, {'error': str(stop.code)}
+    except Exception as error:
+        found, doc = None, {'error': type(error).__name__}
+    try:
+        text = document(command, doc)
+    except Exception as error:  # a value JSON cannot hold: the script's own mistake, still said as a document
+        found, doc = None, {'error': type(error).__name__}
+        text = document(command, doc)
+    try:
+        print(text)
+        sys.stdout.flush()
+    except Exception:
+        if never_fail:
+            return
+        raise
+    if found is not None and keep:
+        remember(found['state'], found['name'], say=lambda line: print(line, file=sys.stderr))
+    if 'error' in doc and not never_fail:
+        sys.exit(1)
+
+
+def text_id(value):
+    """A Slack id or timestamp as JSON carries it: a string, or None."""
+    return value if isinstance(value, str) and value else None
+
+
+def permalink(own, channel, ts):
+    """A message's address in Slack, from the workspace address auth.test gave; None when that is missing or is not a
+    plain https address, since it is printed."""
+    url = own.get('url') if own else None
+    if not (isinstance(url, str) and WORKSPACE(url) and isinstance(ts, str) and TIMESTAMP(ts)):
+        return None
+    return f'{url}archives/{channel}/p{ts.replace(".", "")}'
+
+
+def file_names(message):
+    """The names of a message's first FILES_LISTED files, each on one line and cut ('' for a file without one), and how
+    many files were left out."""
+    files = message.get('files')
+    if not isinstance(files, list):
+        return [], 0
+    names = [cut(one_line(str(f.get('name') or f.get('title') or '')), FIELD_LENGTH) if isinstance(f, dict) else '' for f in files[:FILES_LISTED]]
+    return names, max(len(files) - FILES_LISTED, 0)
+
+
+def poster_json(message, people, look_up):
+    """Who posted a ticket. Its name only from what is remembered unless look_up: --list asks Slack for no name."""
+    user = text_id(message.get('user'))
+    name = (people.name(user) if look_up else people.names.get(user)) if user else None
+    return {'user_id': user, 'bot_id': text_id(message.get('bot_id')), 'name': None if name is None else cut(name, FIELD_LENGTH),
+            'app': bool(message.get('bot_id')), 'this_app': people.ours(message) if people.own else None}
+
+
+def message_json(message, people, text, name):
+    """One reply or hint: who wrote it, whether this app did (None when Slack did not say whose token this is), the text
+    as the prose prints it, and the names of its files."""
+    names, left = file_names(message)
+    return {'ts': message.get('ts'), 'user_id': text_id(message.get('user')), 'bot_id': text_id(message.get('bot_id')),
+            'name': cut(name, FIELD_LENGTH), 'this_app': people.ours(message) if people.own else None, 'text': text,
+            'files': names, 'files_not_listed': left}
+
+
+def ticket_json(t, posted_by, seen, closed, link):
+    """One ticket, read as --list reads it."""
+    question, level, by = ticket_fields(t)
+    return {'ts': t['ts'], 'permalink': link, 'closed': closed, 'question': cut(question, QUESTION_LENGTH),
+            'urgency': None if level is None else short_level(level), 'asked_by': None if by is None else cut(by, FIELD_LENGTH),
+            'posted_by': posted_by, 'reply_count': int(thread_size(t, 0)), 'latest_reply': text_id(t.get('latest_reply')),
+            'others_replied': bool(repliers(t)), 'news': news(t, seen)}
+
+
+def list_json(found):
+    people = People(found['tok'], found['state']['names'], found['own'])
+    return {'channel': found['channel'], 'state': found['name'] or None, 'read_from': found['since'] or None,
+            'open': len(found['open']),
+            'tickets': [ticket_json(t, poster_json(t, people, look_up=False), found['state']['seen'], False,
+                                    permalink(people.own, found['channel'], t['ts'])) for t in found['open']],
+            'lookalikes': lookalike_count(found['messages']), 'conversation': conversation_count(found['messages'])}
+
+
+def answers_json(found):
+    people = found['people']
+    return {'channel': found['channel'], 'state': found['name'] or None, 'all': found['all'], 'peek': found['peek'],
+            'read_from': found['since'] or None, 'open': found['open'],
+            'tickets': [dict(ticket_json(item['ticket'], item['posted_by'], found['before'], item['closed'],
+                                         permalink(people.own, found['channel'], item['ticket']['ts'])),
+                             replies=[message_json(r, people, body, author) for r, body, author in item['replies']],
+                             hints=[message_json(m, people, text, author) for m, text, author in item['hints']])
+                        for item in found['shown']],
+            'lookalikes': lookalike_count(found['messages'])}
 
 
 def entry(people, message, shape):
@@ -1149,7 +1298,8 @@ def main():
     if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=')) for flag in flags):
         sys.exit(__doc__)
     command = next((flag for flag in ORDER if flag in flags), None)
-    if any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'):
+    if (('--json' in flags and command not in ('--list', '--answers'))
+            or (any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'))):
         sys.exit(__doc__)
     if '--setup' in flags:
         setup()
@@ -1162,7 +1312,7 @@ def main():
         who = call('auth.test', token())
         print(f'Posting as {who.get("user")} in {who.get("team")}' + (' (a bot)' if who.get('bot_id') else ' (a person)'))
     elif '--list' in flags:
-        listing()
+        listing('--json' in flags)
     elif '--answers' in flags:
         answers(flags)
     elif '--talk' in flags:
