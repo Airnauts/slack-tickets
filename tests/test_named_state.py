@@ -221,6 +221,27 @@ class NamedTalkTests(ConversationTestCase):
         self.assertEqual(sorted(os.listdir('.slack-tickets')), ['.gitignore', 'state-watcher.json'])
 
 
+class NamedJsonTests(ConversationTestCase):
+    def test_a_quiet_watcher_makes_three_calls_in_json(self):
+        os.environ['SLACK_TICKETS_STATE'] = 'watcher'
+        self.add(ticket(T1))
+        self.add(said(ASK, ANN, 'Which export formats?'))
+        self.add(said(at(1), ANN, 'Yes, Friday.'))
+        for argv in (('--answers', '--json'), ('--talk', '--json')):
+            self.assertIsNone(self.run_main(*argv).code)
+        self.slack.calls.clear()
+        quiet = self.run_main('--answers', '--json')
+        self.assertIsNone(quiet.code)
+        self.assertEqual(json.loads(quiet.out)['tickets'], [])
+        self.assertEqual(self.slack.methods(), ['conversations.history'])
+        self.slack.calls.clear()
+        quiet = self.run_main('--talk', '--json')
+        self.assertIsNone(quiet.code)
+        self.assertEqual(json.loads(quiet.out)['threads'], [])
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'auth.test'])
+        self.assertEqual(sorted(os.listdir('.slack-tickets')), ['.gitignore', 'state-watcher.json'])
+
+
 class StateNameTests(AnswersFixture):
     MALFORMED = ['A', 'Watcher', '-a', 'a_b', 'a.b', '../x', 'a/b', 'a' * 33, '\u00e9', 'a b']
 

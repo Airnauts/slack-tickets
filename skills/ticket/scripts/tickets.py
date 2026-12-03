@@ -19,7 +19,7 @@
   tickets.py --sources-template    prints the template for the register of client documents
   tickets.py --sources             prints the register of client documents, if there is one
   tickets.py ... --channel=<id>    with any command: the channel for this run, when the project has none set
-  tickets.py ... --json            with --list or --answers: one JSON document, the form for tools
+  tickets.py ... --json            with --list, --answers, --talk or --thread: one JSON document, the form for tools
   tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
@@ -1086,6 +1086,13 @@ def ticket_json(t, posted_by, seen, closed, link):
             'others_replied': bool(repliers(t)), 'news': news(t, seen)}
 
 
+def sided_json(item, people):
+    """A message of --talk or --thread: message_json() with where it came from."""
+    message, side = item['message'], item['side']
+    through = bool(message.get('user') and message.get('bot_id') and side not in (THIS_APP, AN_APP))
+    return dict(message_json(message, people, item['text'], item['name']), side=side, through_app=through)
+
+
 def list_json(found):
     people = People(found['tok'], found['state']['names'], found['own'])
     return {'channel': found['channel'], 'state': found['name'] or None, 'read_from': found['since'] or None,
@@ -1107,6 +1114,27 @@ def answers_json(found):
             'lookalikes': lookalike_count(found['messages'])}
 
 
+def talk_json(found):
+    people = found['people']
+    return {'channel': found['channel'], 'state': found['name'] or None, 'all': found['all'], 'peek': found['peek'],
+            'threads': [{'ts': b['top']['ts'], 'permalink': permalink(people.own, found['channel'], b['top']['ts']),
+                         'last_word': b['side'], 'reply_count': int(b['total']), 'may_answer_ticket': b['hint'],
+                         'first': sided_json(b['first'], people), 'replies': [sided_json(item, people) for item in b['replies']],
+                         'earlier_not_shown': b['earlier'], 'new_not_shown': b['new_hidden'], 'long_thread': bool(b['more']),
+                         'new_read': b['read']} for b in found['blocks']],
+            'older_not_shown': found['left'] if found['all'] else 0, 'not_read_yet': 0 if found['all'] else found['left'],
+            'last_word_outside_or_unknown': found['open_ended'], 'still_waiting': found['still'],
+            'left_window': len(found['gone']), 'left_window_ts': found['named']}
+
+
+def thread_json(found):
+    people = found['people']
+    return {'channel': found['channel'], 'ts': found['ts'], 'permalink': permalink(people.own, found['channel'], found['ts']),
+            'is_ticket': is_ticket(found['top']), 'reply_count': int(thread_size(found['top'], len(found['later']))),
+            'messages': [sided_json(item, people) for item in found['entries']],
+            'earlier_not_shown': len(found['later']) - len(found['listed']), 'long_thread': bool(found['more'])}
+
+
 def entry(people, message, shape):
     """One message of --talk or --thread: the prose's "side: name", then its text through shape(). The name comes first
     because a mention in the text shows the names looked up so far."""
@@ -1119,16 +1147,18 @@ def talk_text(text):
     return cut(one_line(text), TALK_LENGTH)
 
 
-def talk_data(flags):
-    """What --talk shows, and the state to remember after it. Every lookup is made here, in the order the lines print."""
+def talk_data(flags, json_form=False):
+    """What --talk shows, and the state to remember after it, for either form. Every lookup is made here, in the order
+    the lines print."""
     channel, tok, name = channel_id(), token(), state_name()
     state = recall(name)
     seen, waiting = state['seen'], state['waiting']
     show_all, keep = '--all' in flags, not ({'--all', '--peek'} & flags)
     cutoff = time.time() - WINDOW_DAYS * 86400
     messages = history(channel, tok, f'{cutoff:.6f}')
-    people = People(tok, state['names'], us(tok))
-    is_closed = closer(tok)
+    own = us(tok)
+    people = People(tok, state['names'], own)
+    is_closed = closer(tok, (lambda: own) if json_form else None)
     after = {m['ts']: t['ts'] for t in messages if is_ticket(t) and not is_closed(t) and not repliers(t) for m in hints(t, messages)}
 
     def newest(m):
@@ -1252,6 +1282,9 @@ def talk(flags):
     """Threads that are not tickets, started in the last WINDOW_DAYS days by a person or an app, and that hold a message by
     a person: those with news since the last --talk, oldest first, or every one with --all, the newest. At most
     TALK_THREADS are printed and TALK_READS read per run, each marked by where its last word came from."""
+    if '--json' in flags:
+        run_json('talk', lambda: talk_data(flags, True), talk_json, keep=True)
+        return
     found = talk_data(flags)
     talk_prose(found)
     remember(found['state'], found['name'])
@@ -1288,7 +1321,10 @@ def thread_prose(found):
         print(f'(A long thread: only its first {THREAD_PAGES * 200} messages were read, so the newest are not shown.)')
 
 
-def show_thread(ts):
+def show_thread(ts, json_form=False):
+    if json_form:
+        run_json('thread', lambda: thread_data(ts), thread_json)
+        return
     thread_prose(thread_data(ts))
 
 
@@ -1298,7 +1334,7 @@ def main():
     if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=')) for flag in flags):
         sys.exit(__doc__)
     command = next((flag for flag in ORDER if flag in flags), None)
-    if (('--json' in flags and command not in ('--list', '--answers'))
+    if (('--json' in flags and command not in ('--list', '--answers', '--talk', '--thread'))
             or (any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'))):
         sys.exit(__doc__)
     if '--setup' in flags:
@@ -1320,7 +1356,7 @@ def main():
     elif '--thread' in flags:
         if len(args) != 1:
             sys.exit(__doc__)
-        show_thread(args[0])
+        show_thread(args[0], '--json' in flags)
     elif '--reply' in flags:
         if len(args) != 2:
             sys.exit(__doc__)

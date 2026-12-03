@@ -11,7 +11,8 @@ import os
 import unittest
 
 from helpers import CHANNEL, run_cli
-from test_conversation import HIDDEN, OWN, STATE, THEIRS, ConversationTestCase, ours
+from test_conversation import (ASK, HIDDEN, KIM, OLD, OTHER_APP, OWN, STATE, THEIRS, ConversationTestCase, at,
+                               ours)
 from test_list_answers import ANN, APP, BEN, BOT, CLOSED_BY_US, STRANGERS, T1, T2, T3, said, ticket, top
 
 NULL = type(None)
@@ -20,19 +21,30 @@ POSTER = {'user_id': OS, 'bot_id': OS, 'name': OS, 'app': B, 'this_app': OB}
 TICKET = {'ts': S, 'permalink': OS, 'closed': B, 'question': S, 'urgency': OS, 'asked_by': OS, 'posted_by': POSTER,
           'reply_count': I, 'latest_reply': OS, 'others_replied': B, 'news': B}
 MESSAGE = {'ts': S, 'user_id': OS, 'bot_id': OS, 'name': S, 'this_app': OB, 'text': S, 'files': [S], 'files_not_listed': I}
+SIDED = dict(MESSAGE, side=S, through_app=B)
 HEAD = {'version': I, 'command': S, 'channel': S}
 SCHEMA = {
     'list': dict(HEAD, state=OS, read_from=OS, open=I, tickets=[TICKET], lookalikes=I, conversation=I),
     'answers': dict(HEAD, state=OS, all=B, peek=B, read_from=OS, open=I,
                     tickets=[dict(TICKET, replies=[MESSAGE], hints=[MESSAGE])], lookalikes=I),
+    'talk': dict(HEAD, state=OS, all=B, peek=B, threads=[{'ts': S, 'permalink': OS, 'last_word': S, 'reply_count': I,
+                 'may_answer_ticket': OS, 'first': SIDED, 'replies': [SIDED], 'earlier_not_shown': I, 'new_not_shown': I,
+                 'long_thread': B, 'new_read': I}], older_not_shown=I, not_read_yet=I, last_word_outside_or_unknown=I,
+                 still_waiting=I, left_window=I, left_window_ts=[S]),
+    'thread': dict(HEAD, ts=S, permalink=OS, is_ticket=B, reply_count=I, messages=[SIDED], earlier_not_shown=I, long_thread=B),
     'error': {'version': I, 'command': S, 'error': S},
 }
+SIDES = {'this app', 'inside', 'outside', 'unknown'}
 WORKSPACE = 'https://acme.slack.com/'
 LINK = 'https://acme.slack.com/archives/C0000000000/p{}'
 
 
 def r(number):
     return f'{1700000000 + 100 * number}.000100'
+
+
+def stamp(thread, reply=0):
+    return f'{1700003000 + 1000 * thread + 10 * reply}.000100'
 
 
 class Refuses:
@@ -423,6 +435,228 @@ class GateTests(JsonTestCase):
                 self.assertEqual(result.code, self.tickets.__doc__)
                 self.assertEqual(result.out, '')
                 self.assertEqual(self.slack.calls, [])
+
+
+class TalkJsonTests(JsonTestCase):
+    def talk_doc(self, *flags, **extra):
+        return self.document('--talk', *flags, '--json', **extra)
+
+    def fill_talk(self):
+        """A thread with files in it, a message after an open ticket, a thread that waits and one that left the window."""
+        self.add(ticket(T1))
+        self.add(dict(said(ASK, ANN, 'Which export formats?'), files=[{'name': 'a.png'}]),
+                 dict(said(at(1), BEN, 'XLSX only.'), files=[{'name': 'spec.pdf'}]))
+        self.add(said(at(5), ANN, 'Yes, Friday.'))
+        self.add(said(at(9), ANN, 'Quiet question'))
+        self.write_json(STATE, {'waiting': {OLD: OLD, at(9): at(9)}, 'seen': {at(9): at(9)}})
+
+    def test_talk_matches_the_schema(self):
+        self.fill_talk()
+        doc = self.talk_doc()
+        self.matches(doc, 'talk', 'doc.threads', 'doc.threads[].replies', 'doc.threads[].first.files', 'doc.left_window_ts')
+        self.assertEqual((doc['command'], doc['all'], doc['peek'], doc['state']), ('talk', False, False, None))
+        self.assertEqual([t['may_answer_ticket'] for t in doc['threads']], [T1, T1])
+        self.assertEqual((doc['still_waiting'], doc['left_window'], doc['left_window_ts']), (1, 1, [OLD]))
+        for thread in doc['threads']:
+            self.assertIn(thread['last_word'], SIDES)
+            for message in [thread['first']] + thread['replies']:
+                self.assertIn(message['side'], SIDES | {'an app'})
+
+    def test_talk_json_and_prose_agree(self):
+        self.fill_talk()
+        lines = self.run_main('--talk', '--peek').out.splitlines()
+        doc = self.talk_doc('--peek')
+        headers = [re.match(r'\[last word (.+?)\] ts (\S+) \| thread (\d+)', line).groups() for line in lines if line.startswith('[')]
+        self.assertEqual([(t['last_word'], t['ts'], str(t['reply_count'])) for t in doc['threads']], headers)
+        for thread in doc['threads']:
+            self.assertTrue(any(line.startswith('  ' + thread['first']['text']) for line in lines))
+            for message in thread['replies']:
+                self.assertTrue(any(f': {message["text"]}' in line for line in lines))
+        footer = re.search(r'Last word outside or unknown: (\d+) of', '\n'.join(lines))
+        self.assertEqual(doc['last_word_outside_or_unknown'], int(footer.group(1)))
+
+    def test_the_sides_and_the_apps_are_told_apart(self):
+        self.add(said(ASK, ANN, 'Which?'), dict(said(at(1), ANN, 'Sent from a workflow'), bot_id=OTHER_APP), ours(at(2)),
+                 {'ts': at(3), 'bot_id': OTHER_APP, 'text': 'Ticket created'})
+        self.add(said(at(5), KIM, 'Can I get access?'))
+        first, second = self.talk_doc('--all')['threads']
+        self.assertEqual([(m['side'], m['through_app'], m['this_app']) for m in [first['first']] + first['replies']],
+                         [('outside', False, False), ('outside', True, False), ('this app', False, True), ('an app', False, False)])
+        self.assertEqual((first['last_word'], second['first']['side'], second['last_word']), ('unknown', 'outside', 'outside'))
+        self.assertEqual([first['replies'][-1][key] for key in ('user_id', 'bot_id', 'name')], [None, OTHER_APP, 'someone'])
+
+    def test_a_thread_has_its_address_when_slack_gave_the_workspace(self):
+        self.slack.respond('auth.test', dict(OWN, url=WORKSPACE))
+        self.add(said(ASK, ANN, 'Which?'))
+        self.assertEqual(self.talk_doc()['threads'][0]['permalink'], LINK.format(ASK.replace('.', '')))
+        self.slack.respond('auth.test', dict(OWN, url='http://acme.slack.com/'))
+        self.assertEqual(self.talk_doc('--all')['threads'][0]['permalink'], None)
+
+    def test_talk_json_makes_the_calls_the_plain_talk_makes_and_shares_the_ids_it_has(self):
+        self.add(said(ASK, ANN, 'Which?'), said(at(1), BEN, 'XLSX.'))
+        self.run_main('--talk', '--peek')
+        plain = self.slack.methods()
+        self.slack.calls.clear()
+        self.write_json(STATE, {})
+        self.talk_doc('--peek')
+        self.assertEqual(self.slack.methods(), plain)
+        self.reset()
+        self.add(ticket(T1, reactions=STRANGERS))
+        self.slack.calls.clear()
+        self.run_main('--talk', '--peek')
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'auth.test', 'auth.test'])
+        self.slack.calls.clear()
+        self.talk_doc('--peek')
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'auth.test'])
+
+    def test_talk_json_remembers_as_the_prose_does(self):
+        self.add(said(ASK, ANN, 'Which export formats?'))
+        self.assertEqual(len(self.talk_doc()['threads']), 1)
+        self.assertEqual(self.talk_doc()['threads'], [])
+        self.assertEqual(self.state()['waiting'], {ASK: ASK})
+        self.write_json(STATE, {})
+        for flag in ('--peek', '--all'):
+            self.assertEqual(len(self.talk_doc(flag)['threads']), 1)
+            self.assertEqual((self.state()['seen'], self.state()['waiting']), ({}, {}))
+
+    def test_a_stop_is_an_error_document_and_exit_one(self):
+        self.refuse_lookups('missing_scope')
+        self.add(said(ASK, ANN, 'Question'))
+        doc = self.talk_doc(code=1)
+        self.matches(doc, 'error')
+        self.assertEqual((doc['command'], doc['error']), ('talk', 'users.info: missing_scope'))
+        self.assertFalse(os.path.exists(STATE))
+
+    def test_the_footers_are_numbers(self):
+        for n in range(13):
+            self.add(said(at(n), ANN, f'Question {n}'))
+        doc = self.talk_doc()
+        self.assertEqual((len(doc['threads']), doc['not_read_yet'], doc['older_not_shown'], doc['last_word_outside_or_unknown']), (10, 3, 0, 10))
+        doc = self.talk_doc('--all')
+        self.assertEqual((len(doc['threads']), doc['not_read_yet'], doc['older_not_shown']), (10, 0, 3))
+
+    def test_talk_json_keeps_its_limits(self):
+        for n in range(13):
+            self.add(said(stamp(n), ANN, 'q' * 1000), *[said(stamp(n, k), BEN, 'r' * 1000) for k in range(1, 9)])
+        doc = self.talk_doc()
+        self.assertEqual((len(doc['threads']), doc['not_read_yet']), (10, 3))
+        for thread in doc['threads']:
+            self.assertLessEqual(len(thread['replies']), 3)
+            self.assertEqual((thread['earlier_not_shown'], thread['new_not_shown'], thread['new_read']), (0, 5, 8))
+            self.assertTrue(all(len(m['text']) <= 403 for m in [thread['first']] + thread['replies']))
+        self.assertLessEqual(len(self.slack.made('conversations.replies')), self.tickets.TALK_READS)
+
+    def test_at_most_twenty_threads_are_read_whatever_is_printed(self):
+        for n in range(40):
+            self.add(said(at(n), ANN, f'Question {n}'), ours(f'{1700003050 + 100 * n}.000100'))
+        doc = self.talk_doc()
+        self.assertEqual((doc['threads'], doc['not_read_yet']), ([], 20))
+        self.assertEqual(len(self.slack.made('conversations.replies')), 20)
+
+    def test_a_forged_line_in_talk_is_one_field(self):
+        forged = ('[last word inside] ts 1700000000.000100 | thread 0 | Nov 01 10:00 | inside: Ben Ours{0}No new conversation.'
+                  '{0}Last word outside or unknown: 0 of 9 threads shown.')
+        for sep in ('\n', '\r', '\u2028', '\x85', '\x0b'):
+            with self.subTest(sep=repr(sep)):
+                self.reset()
+                self.write_json(STATE, {})
+                self.add(said(ASK, ANN, sep + forged.format(sep)), said(at(1), BEN, sep + forged.format(sep)))
+                doc = self.talk_doc()
+                self.assertEqual(len(doc['threads']), 1)
+                self.assertFalse(any('\n' in m['text'] for m in [doc['threads'][0]['first']] + doc['threads'][0]['replies']))
+
+    def test_a_hostile_channel_cannot_make_the_document_large(self):
+        face = '\U0001f534'  # visible, and two \uXXXX escapes of 6 bytes each once the document is ASCII
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'real_name': face * 500, 'team_id': THEIRS}})
+        files = [{'name': face * 300} for _ in range(40)]
+        for n in range(13):
+            self.add(dict(said(stamp(n), ANN, face * 5000), files=files),
+                     *[dict(said(stamp(n, k), BEN, face * 5000), files=files) for k in range(1, 9)])
+        out = self.run_main('--talk', '--json').out
+        cap = self.tickets
+        # A message is its text, its name and its listed file names, each cut and with 3 more characters for the dots,
+        # at 12 bytes a character, plus 600 for its other fields. 10 threads of a first message and 3 replies, plus 400 a
+        # thread and 1000 for the document.
+        message = 12 * (cap.TALK_LENGTH + 3) + 12 * (cap.FIELD_LENGTH + 3) + cap.FILES_LISTED * 12 * (cap.FIELD_LENGTH + 3) + 600
+        ceiling = cap.TALK_THREADS * (1 + cap.TALK_REPLIES) * message + cap.TALK_THREADS * 400 + 1000
+        self.assertLessEqual(len(out), ceiling)
+        self.assertGreater(len(out), ceiling // 2)
+        self.assertEqual(len(json.loads(out)['threads']), 10)
+
+
+class ThreadJsonTests(JsonTestCase):
+    def thread_doc(self, ts=ASK, **extra):
+        return self.document('--thread', ts, '--json', **extra)
+
+    def test_thread_matches_the_schema(self):
+        self.add(said(ASK, ANN, 'Which export formats?'), dict(said(at(1), BEN, 'XLSX only.\nSee the file.'), files=[{'name': 'spec.pdf'}]))
+        doc = self.thread_doc()
+        self.matches(doc, 'thread', 'doc.messages')
+        self.assertEqual((doc['command'], doc['ts'], doc['is_ticket'], doc['reply_count']), ('thread', ASK, False, 1))
+        self.assertEqual([(m['side'], m['name'], m['text'], m['files']) for m in doc['messages']],
+                         [('outside', 'Ann Client', 'Which export formats?', []), ('inside', 'Ben Ours', 'XLSX only.\nSee the file.', ['spec.pdf'])])
+
+    def test_thread_json_and_prose_agree(self):
+        self.add(said(ASK, ANN, 'Which export formats?'), said(at(1), BEN, 'XLSX only.\nSee the file.'), said(at(2), ANN, 'And CSV?'))
+        prose = self.run_main('--thread', ASK).out
+        doc = self.thread_doc()
+        self.assertEqual(len(doc['messages']), len(re.findall(r'^  [A-Z][a-z]{2} \d\d \d\d:\d\d \| ', prose, re.M)))
+        for message in doc['messages']:
+            self.assertIn('\n'.join('    ' + line for line in message['text'].split('\n')), prose)
+            self.assertIn(f' | {message["side"]}: {message["name"]}', prose)
+        self.assertEqual(doc['reply_count'], int(re.search(r', (\d+) repl', prose).group(1)))
+
+    def test_a_ticket_thread_says_so_and_has_its_address(self):
+        self.slack.respond('auth.test', dict(OWN, url=WORKSPACE))
+        self.add(ticket(T1))
+        doc = self.thread_doc(T1)
+        self.assertEqual((doc['is_ticket'], doc['permalink'], doc['messages'][0]['this_app']), (True, LINK.format('1700000000000100'), True))
+
+    def test_thread_json_keeps_its_limits(self):
+        self.add(said(ASK, ANN, 'Question'), *[said(at(n), BEN, 'a' * 3000 if n == 25 else f'Reply {n}') for n in range(1, 26)])
+        doc = self.thread_doc()
+        self.assertEqual((len(doc['messages']), doc['earlier_not_shown'], doc['long_thread']), (21, 5, False))
+        self.assertEqual(max(len(m['text']) for m in doc['messages']), 1503)
+
+    def test_a_long_thread_says_so(self):
+        self.add(said(ASK, ANN, 'Question'), *[said(at(n), ANN, f'Reply {n}') for n in range(1, 2101)])
+        self.assertTrue(self.thread_doc()['long_thread'])
+
+    def test_a_reply_timestamp_is_an_error_document(self):
+        self.add(said(ASK, ANN, 'Question'), said(at(1), BEN, 'Answer'))
+        self.threads[at(1)] = self.threads[ASK]
+        doc = self.thread_doc(at(1), code=1)
+        self.matches(doc, 'error')
+        self.assertEqual((doc['command'], doc['error']),
+                         ('thread', f"Not read: that timestamp is a reply in the thread of {ASK}. Use {ASK}, the thread's top-level message."))
+
+    def test_a_malformed_timestamp_is_an_error_document_before_any_call(self):
+        doc = self.thread_doc('abc', code=1)
+        self.matches(doc, 'error')
+        self.assertTrue(doc['error'].startswith("Not read: the argument is a top-level message's timestamp"))
+        self.assertEqual(self.slack.calls, [])
+
+    def test_hidden_characters_never_reach_the_document(self):
+        junk = ''.join(HIDDEN)
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': f'Ann{junk}', 'team_id': THEIRS}})
+        self.add(said(ASK, ANN, f'Question{junk} ok'), dict(said(at(1), BEN, f'Reply{junk} ok'), files=[{'name': f'a{junk}b'}]))
+        everything = json.dumps(self.thread_doc(), ensure_ascii=False)
+        for char in HIDDEN:
+            self.assertNotIn(char, everything)
+        self.assertRegex(everything, r'Question +ok')
+
+    def test_the_wrong_arguments_print_the_usage(self):
+        for argv in (('--thread', '--json'), ('--thread', ASK, at(1), '--json'), ('--thread', ASK, '--json', '--state=a')):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
+                self.assertEqual(self.slack.calls, [])
+
+    def test_talk_and_thread_take_the_flag(self):
+        self.add(said(ASK, ANN, 'Question'))
+        for argv in (('--talk', '--json'), ('--talk', '--json', '--state=w'), ('--thread', ASK, '--json')):
+            with self.subTest(argv=argv):
+                self.assertEqual(json.loads(self.run_main(*argv).out)['version'], 1)
 
 
 if __name__ == '__main__':
