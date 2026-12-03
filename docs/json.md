@@ -39,19 +39,20 @@ A ticket:
 - `closed`: true when a check mark from its author or from this app is on it.
 - `question`, `urgency`, `asked_by`: the ticket's own fields, cut as in `--list`. Urgency without emoji codes. `null`
   when the ticket has no such field.
-- `posted_by`: `user_id`, `bot_id` (or `null`), `name` (the Slack name, cut to 80 characters), `app` (an app posted it)
-  and `this_app`.
+- `posted_by`: `user_id`, `bot_id` and `name` (the Slack name, cut to 80 characters), each `null` when there is none,
+  `app` (an app posted it) and `this_app`.
 - `reply_count`, `latest_reply` (or `null`), `others_replied` (someone besides its author replied).
 - `news`: someone besides its author replied after what this state last showed. It is `NEW since the last check` in
   `--list`.
 
-A message: `ts`, `user_id`, `bot_id` (each or `null`), `name` (the Slack name cut to 80 characters, `someone` when
-unknown), `this_app`, `text`, `files` and `files_not_listed`. In `--talk` and `--thread` also `side` (`this app`,
-`inside`, `outside`, `unknown` or `an app`) and `through_app` (a person's message sent through another app).
+A message: `ts`, `user_id`, `bot_id` (each `null` when the message has none), `name` (the Slack name cut to 80
+characters, `someone` when unknown), `this_app`, `text`, `files` and `files_not_listed`. In `--talk` and `--thread`
+also `side` (`this app`, `inside`, `outside`, `unknown` or `an app`) and `through_app` (a person's message sent through
+another app).
 
-`files` holds the names of the message's first 10 files, each cleaned, on one line and cut to 80 characters. A file
-without a name gives `""`. `files_not_listed` is the number of files left out, 0 when none. A file name is text from
-outside, like any other.
+`files` holds the names of the message's first 10 files, each cleaned, on one line and cut to 80 characters. A file's
+name is its `name`, else its `title`; a file with neither gives `""`. `files_not_listed` is the number of files left
+out, 0 when none. A file name is text from outside, like any other.
 
 ## --list --json
 

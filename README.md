@@ -189,7 +189,8 @@ from another. A tool that watches the channel keeps its own: set `SLACK_TICKETS_
 session or program starts, or add `--state=<name>` to one command. Do not set it in the project's settings, which every
 session reads. The name is up to 32 lowercase letters, digits and hyphens. That state is
 `.slack-tickets/state-<name>.json`, beside the shared file and kept by the same rules, and it is read and written on
-its own. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`.
+its own. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`, and the plain `--list` then
+starts its first line with `Channel <id>, state watcher:`.
 
 A watcher started with `SLACK_TICKETS_STATE=watcher` checks every 30 minutes with:
 
