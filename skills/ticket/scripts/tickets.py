@@ -469,16 +469,24 @@ def looks_like_ticket(message):
     return (message.get('text') or '').lstrip().startswith('*Q:') and not is_ticket(message)
 
 
+def lookalike_count(messages):
+    return sum(1 for m in messages if looks_like_ticket(m))
+
+
 def lookalikes(messages):
     """The line that counts messages starting like a ticket that is_ticket() left out, so a wrong rule shows."""
-    found = sum(1 for m in messages if looks_like_ticket(m))
+    found = lookalike_count(messages)
     return [f'Not tickets, though they start with *Q: (no Urgency or Asked by field), in what was read: {found}.'] if found else []
+
+
+def conversation_count(messages):
+    return sum(1 for m in messages if by_people(m) and not looks_like_ticket(m))
 
 
 def conversation(messages):
     """The line that says the channel carries messages by people besides the tickets; none when it does not. A message
     the look-alike line already counts is not counted again."""
-    found = sum(1 for m in messages if by_people(m) and not looks_like_ticket(m))
+    found = conversation_count(messages)
     return [f'Not tickets, top-level messages by people, in what was read: {found}.'] if found else []
 
 
@@ -635,32 +643,56 @@ def listing():
             pass
 
 
-def list_lines():
+def list_data():
+    """What --list shows. Raises as any reading command does; listing() catches it."""
     channel, tok = channel_id(), token()
     state = recall()
     messages, since = read_from(channel, tok, state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
     is_closed = closer(tok)
     still_open = [t for t in tickets if not is_closed(t)]
+    return {'channel': channel, 'tok': tok, 'state': state, 'messages': messages, 'since': since, 'open': still_open}
+
+
+def list_lines():
+    found = list_data()
+    since = found['since']
     read = f', read from {datetime.datetime.fromtimestamp(float(since)).strftime("%b %d")} on' if since else ''
-    lines = [f'Channel {channel}: {len(still_open)} open{read}. Open tickets, oldest first:']
-    return lines + [ticket_line(t, state['seen']) for t in still_open] + lookalikes(messages) + conversation(messages)
+    lines = [f'Channel {found["channel"]}: {len(found["open"])} open{read}. Open tickets, oldest first:']
+    return (lines + [ticket_line(t, found['state']['seen']) for t in found['open']]
+            + lookalikes(found['messages']) + conversation(found['messages']))
+
+
+def ticket_fields(t):
+    """A ticket's question, urgency and asker as --list reads them, before they are cut; None for a field it lacks."""
+    lines = re.sub(r'<[^>|]*\|([^>]*)>', r'\1', clean(t.get('text') or '')).split('\n')
+    parts = fields(lines[1:])
+    level = next((part[len('Urgency:'):].strip() for part in parts if part.startswith('Urgency:')), None)
+    by = next((part[len('Asked by:'):].strip() for part in parts if part.startswith('Asked by:')), None)
+    return lines[0].strip('* ').removeprefix('Q:').strip(), level, by
+
+
+def short_level(level):
+    """An urgency without its emoji codes, cut."""
+    return cut(re.sub(r':[a-z_]+:', '', level).strip() or level, FIELD_LENGTH)
+
+
+def news(t, seen):
+    """Someone besides its author replied after what this state last showed: --list's NEW since the last check."""
+    return bool(repliers(t)) and float(t.get('latest_reply', '0')) > float(seen.get(t['ts'], '0'))
 
 
 def ticket_line(t, seen):
     """The --list line of one open ticket."""
-    lines = re.sub(r'<[^>|]*\|([^>]*)>', r'\1', clean(t.get('text') or '')).split('\n')
-    parts = fields(lines[1:])
-    level = next((part[len('Urgency:'):].strip() for part in parts if part.startswith('Urgency:')), '?')
-    level = cut(re.sub(r':[a-z_]+:', '', level).strip() or level, FIELD_LENGTH)
-    by = cut(next((part[len('Asked by:'):].strip() for part in parts if part.startswith('Asked by:')), ''), FIELD_LENGTH)
+    question, level, by = ticket_fields(t)
+    level = short_level('?' if level is None else level)
+    by = cut(by or '', FIELD_LENGTH)
     day = datetime.datetime.fromtimestamp(float(t['ts'])).strftime('%b %d')
     thread = t.get('reply_count', 0)
     # The ticket's own Details reply comes from its author; anyone else in the thread is an answer or a routing tag.
     others = repliers(t)
-    unread = bool(others) and float(t.get('latest_reply', '0')) > float(seen.get(t['ts'], '0'))
-    fresh = (', others replied' if others else ', no reply yet') + (', NEW since the last check' if unread else '')
-    question = cut(lines[0].strip('* ').removeprefix('Q:').strip(), QUESTION_LENGTH)
+    fresh = (', others replied' if others else ', no reply yet') + (', NEW since the last check' if news(t, seen) else '')
+    question = cut(question, QUESTION_LENGTH)
     person = '' if t.get('bot_id') else "; posted from a person's account"
     return f'- {question} [{level}; {day}{" by " + by if by else ""}{person}; thread {thread}{fresh}; ts {t["ts"]}]'
 
@@ -817,19 +849,21 @@ def close(ts):
     print(f'Closed {ts}.')
 
 
-def answers(flags):
+def answers_data(flags):
+    """What --answers shows, and the state to remember after it. Every lookup is made here, in the order the lines
+    print, so they are the same whatever prints them."""
     channel, tok = channel_id(), token()
     state = recall()
     names, seen = state.setdefault('names', {}), state.setdefault('seen', {})
     hinted = state.setdefault('hinted', {})
+    before = dict(seen)
     people = People(tok, names)
-    name, plain = people.name, people.plain
-    show_all = '--all' in flags
-    messages, _ = read_from(channel, tok, '' if show_all else state['oldest_open'].get(channel, ''))
+    show_all, peek = '--all' in flags, '--peek' in flags
+    messages, since = read_from(channel, tok, '' if show_all else state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
     is_closed = closer(tok)
 
-    open_count, shown = 0, 0
+    open_count, shown = 0, []
     for ticket in tickets:
         closed = is_closed(ticket)
         open_count += 0 if closed else 1
@@ -844,46 +878,71 @@ def answers(flags):
         offered = [] if closed or repliers(ticket) else hints(ticket, messages)
         new_hints = [m for m in offered if show_all or float(m['ts']) > float(hinted.get(ticket['ts'], '0'))]
         if not fresh and not new_hints and not show_all:
-            if fetched and '--peek' not in flags:  # nothing to show, so no need to read it again until it grows
+            if fetched and not peek:  # nothing to show, so no need to read it again until it grows
                 seen[ticket['ts']] = latest
             continue
-        lines = plain(ticket['text']).split('\n')
+        lines = people.plain(ticket['text']).split('\n')
+        poster = None if ticket.get('bot_id') else people.name(ticket.get('user'))
+        said = [(reply, people.plain(reply.get('text')), people.name(reply.get('user'))) for reply in fresh]
+        noted = [(m, cut(one_line(people.plain(m.get('text'), look_up=False)), HINT_LENGTH), people.name(m.get('user')))
+                 for m in new_hints]
+        shown.append({'ticket': ticket, 'closed': closed, 'lines': lines, 'poster': poster, 'replies': said, 'hints': noted})
+        if not peek and not show_all:
+            seen[ticket['ts']] = latest
+            if new_hints:
+                hinted[ticket['ts']] = new_hints[-1]['ts']
+    if not peek:
+        newest, kept = bound(tickets, is_closed), state['oldest_open'].get(channel, '')
+        if not show_all or not kept or (newest and float(newest) < float(kept)) or all(t['ts'] != kept for t in tickets):
+            state['oldest_open'][channel] = newest
+    return {'channel': channel, 'state': state, 'before': before, 'people': people, 'messages': messages, 'since': since,
+            'shown': shown, 'open': open_count, 'all': show_all, 'peek': peek}
+
+
+def answers_prose(found):
+    for item in found['shown']:
+        ticket, lines = item['ticket'], item['lines']
         question = cut(lines[0].strip('*').strip(), QUESTION_LENGTH)
         parts = fields(lines)
         urgency = cut(next((part for part in parts if part.startswith('Urgency:')), ''), FIELD_LENGTH)
         by = next((' by ' + cut(part[len('Asked by:'):].strip(), FIELD_LENGTH) for part in parts if part.startswith('Asked by:')), '')
-        poster = '' if ticket.get('bot_id') else f" | posted from a person's account ({name(ticket.get('user'))})"
-        print(f'[{"closed" if closed else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{poster}')
-        for reply in fresh:
-            body = plain(reply.get('text')).replace('\n', '\n      ')
+        poster = '' if item['poster'] is None else f" | posted from a person's account ({item['poster']})"
+        print(f'[{"closed" if item["closed"] else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{poster}')
+        for reply, body, author in item['replies']:
+            body = body.replace('\n', '\n      ')
             files = f' [{len(reply["files"])} file(s) attached]' if reply.get('files') else ''
-            print(f'    {name(reply.get("user"))}, {when(reply["ts"])}: {body}{files}')
-        if new_hints:
+            print(f'    {author}, {when(reply["ts"])}: {body}{files}')
+        if item['hints']:
             print('  Not in its thread: posted in the channel after it, by others, and may be unrelated:')
-            for m in new_hints:
-                text = one_line(plain(m.get('text'), look_up=False))
-                print(f'    > {name(m.get("user"))}, {when(m["ts"])}: {cut(text, HINT_LENGTH)}')
-        shown += 1
-        if '--peek' not in flags and not show_all:
-            seen[ticket['ts']] = latest
-            if new_hints:
-                hinted[ticket['ts']] = new_hints[-1]['ts']
-    if not shown:
+            for m, text, author in item['hints']:
+                print(f'    > {author}, {when(m["ts"])}: {text}')
+    if not found['shown']:
         print('No new replies.')
-    for line in lookalikes(messages):
+    for line in lookalikes(found['messages']):
         print(line)
-    print(f'{count(open_count, "ticket")} open.')
-    if '--peek' not in flags:
-        newest, kept = bound(tickets, is_closed), state['oldest_open'].get(channel, '')
-        if not show_all or not kept or (newest and float(newest) < float(kept)) or all(t['ts'] != kept for t in tickets):
-            state['oldest_open'][channel] = newest
-    remember(state)
+    print(f'{count(found["open"], "ticket")} open.')
 
 
-def talk(flags):
-    """Threads that are not tickets, started in the last WINDOW_DAYS days by a person or an app, and that hold a message by
-    a person: those with news since the last --talk, oldest first, or every one with --all, the newest. At most
-    TALK_THREADS are printed and TALK_READS read per run, each marked by where its last word came from."""
+def answers(flags):
+    found = answers_data(flags)
+    answers_prose(found)
+    remember(found['state'])
+
+
+def entry(people, message, shape):
+    """One message of --talk or --thread: the prose's "side: name", then its text through shape(). The name comes first
+    because a mention in the text shows the names looked up so far."""
+    who = people.who(message)
+    return {'message': message, 'who': who, 'side': people.side(message), 'name': people.name(message.get('user')),
+            'text': shape(people.plain(message.get('text'), look_up=False))}
+
+
+def talk_text(text):
+    return cut(one_line(text), TALK_LENGTH)
+
+
+def talk_data(flags):
+    """What --talk shows, and the state to remember after it. Every lookup is made here, in the order the lines print."""
     channel, tok = channel_id(), token()
     state = recall()
     seen, waiting = state['seen'], state['waiting']
@@ -944,31 +1003,57 @@ def talk(flags):
         earlier, new_hidden = 0 if more else max(total - len(later), 0), len(later) - len(listed)
         if show_all:
             earlier, new_hidden = earlier + new_hidden, 0
-        hint = f' | may answer the ticket {after[top["ts"]]}' if top['ts'] in after else ''
-        lines = [f'[last word {side}] ts {top["ts"]} | thread {total}{hint} | {when(top["ts"])} | {people.who(top)}',
-                 '  ' + cut(one_line(people.plain(top.get('text'), look_up=False)), TALK_LENGTH) + attached(top)]
-        if earlier:
-            lines.append(f'    (earlier, not shown: {replies_count(earlier)})')
-        if new_hidden:
-            lines.append(f'    (new, not shown: {replies_count(new_hidden)}. tickets.py --thread {top["ts"]} shows them.)')
-        for r in listed:
-            lines.append(f'    {when(r["ts"])} | {people.who(r)}: '
-                         f'{cut(one_line(people.plain(r.get("text"), look_up=False)), TALK_LENGTH)}{attached(r)}')
-        if more:
-            lines.append(f'    (a long thread: {len(later)} new messages were read, not all. tickets.py --thread {top["ts"]} shows more.)')
-        blocks.append((top, side, upto, lines))
+        first = entry(people, top, talk_text)
+        shown = [entry(people, r, talk_text) for r in listed]
+        blocks.append({'top': top, 'side': side, 'upto': upto, 'total': total, 'hint': after.get(top['ts']), 'first': first,
+                       'replies': shown, 'earlier': earlier, 'new_hidden': new_hidden, 'more': more, 'read': len(later)})
     if show_all:
         blocks.reverse()
     open_ended = 0
-    for top, side, upto, lines in blocks:
-        print('\n'.join(lines))
+    for block in blocks:
+        ts, side, upto = block['top']['ts'], block['side'], block['upto']
         open_ended += side in (OUTSIDE, UNKNOWN)
         if keep:
-            seen[top['ts']] = upto
+            seen[ts] = upto
             if side in (OUTSIDE, UNKNOWN):
-                waiting[top['ts']] = upto
+                waiting[ts] = upto
             else:
-                waiting.pop(top['ts'], None)
+                waiting.pop(ts, None)
+    still, gone = 0, []
+    if not show_all:
+        printed = {block['top']['ts'] for block in blocks}
+        still = sum(1 for m in threads if m['ts'] not in printed and m['ts'] in waiting and float(waiting[m['ts']]) >= float(newest(m)))
+    if keep:
+        gone = [ts for ts, last in waiting.items() if float(last) < cutoff or (TIMESTAMP(ts) and float(ts) < cutoff)]
+        for ts in gone:
+            del waiting[ts]
+    return {'channel': channel, 'state': state, 'people': people, 'all': show_all, 'peek': '--peek' in flags,
+            'blocks': blocks, 'left': left, 'open_ended': open_ended, 'still': still, 'gone': gone,
+            'named': [ts for ts in gone if TIMESTAMP(ts)][:10]}
+
+
+def talk_lines(block):
+    """The prose of one thread of --talk."""
+    top, first, side = block['top'], block['first'], block['side']
+    hint = f' | may answer the ticket {block["hint"]}' if block['hint'] else ''
+    lines = [f'[last word {side}] ts {top["ts"]} | thread {block["total"]}{hint} | {when(top["ts"])} | {first["who"]}',
+             '  ' + first['text'] + attached(top)]
+    if block['earlier']:
+        lines.append(f'    (earlier, not shown: {replies_count(block["earlier"])})')
+    if block['new_hidden']:
+        lines.append(f'    (new, not shown: {replies_count(block["new_hidden"])}. tickets.py --thread {top["ts"]} shows them.)')
+    for item in block['replies']:
+        r = item['message']
+        lines.append(f'    {when(r["ts"])} | {item["who"]}: {item["text"]}{attached(r)}')
+    if block['more']:
+        lines.append(f'    (a long thread: {block["read"]} new messages were read, not all. tickets.py --thread {top["ts"]} shows more.)')
+    return lines
+
+
+def talk_prose(found):
+    blocks, left, show_all = found['blocks'], found['left'], found['all']
+    for block in blocks:
+        print('\n'.join(talk_lines(block)))
     if not blocks:
         print(f'No conversation in the last {WINDOW_DAYS} days.' if show_all else 'No new conversation.')
     if left and show_all:
@@ -976,24 +1061,25 @@ def talk(flags):
     elif left:
         print(f'Not read yet: {count(left, "more thread")} that may have news. They are read at the next checks, oldest first.')
     if blocks:
-        print(f'Last word outside or unknown: {open_ended} of {count(len(blocks), "thread")} shown.')
-    if not show_all:
-        printed = {top['ts'] for top, _, _, _ in blocks}
-        still = sum(1 for m in threads if m['ts'] not in printed and m['ts'] in waiting and float(waiting[m['ts']]) >= float(newest(m)))
-        if still:
-            print(f'Shown before, last word still outside or unknown: {count(still, "thread")}. tickets.py --talk --all shows them again.')
-    if keep:
-        gone = [ts for ts, last in waiting.items() if float(last) < cutoff or (TIMESTAMP(ts) and float(ts) < cutoff)]
-        for ts in gone:
-            del waiting[ts]
-        if gone:
-            named = [ts for ts in gone if TIMESTAMP(ts)][:10]
-            print(f'Older than two weeks now, last word still outside or unknown: {count(len(gone), "thread")}. tickets.py --thread <ts> reads one.'
-                  + (f' Their ts: {" ".join(named)}' if named else ''))
-    remember(state)
+        print(f'Last word outside or unknown: {found["open_ended"]} of {count(len(blocks), "thread")} shown.')
+    if found['still']:
+        print(f'Shown before, last word still outside or unknown: {count(found["still"], "thread")}. tickets.py --talk --all shows them again.')
+    if found['gone']:
+        named = found['named']
+        print(f'Older than two weeks now, last word still outside or unknown: {count(len(found["gone"]), "thread")}. tickets.py --thread <ts> reads one.'
+              + (f' Their ts: {" ".join(named)}' if named else ''))
 
 
-def show_thread(ts):
+def talk(flags):
+    """Threads that are not tickets, started in the last WINDOW_DAYS days by a person or an app, and that hold a message by
+    a person: those with news since the last --talk, oldest first, or every one with --all, the newest. At most
+    TALK_THREADS are printed and TALK_READS read per run, each marked by where its last word came from."""
+    found = talk_data(flags)
+    talk_prose(found)
+    remember(found['state'])
+
+
+def thread_data(ts):
     """One thread, bounded: its first message and its last THREAD_REPLIES replies, each cut to THREAD_LENGTH."""
     if not TIMESTAMP(ts):
         sys.exit("Not read: the argument is a top-level message's timestamp, as printed by --talk (like 1700000000.000100).")
@@ -1005,15 +1091,27 @@ def show_thread(ts):
     thread, more = read_thread(channel, tok, ts, THREAD_PAGES)
     later = [r for r in thread if r.get('ts') != ts]
     listed = later[-THREAD_REPLIES:]
-    print(f'Thread {ts} in {channel}, {"a ticket" if is_ticket(top) else "not a ticket"}, '
-          f'{replies_count(thread_size(top, len(later)))}:')
-    for number, message in enumerate([top] + listed):
+    entries = [entry(people, m, lambda text: cut(text, THREAD_LENGTH)) for m in [top] + listed]
+    return {'channel': channel, 'ts': ts, 'top': top, 'people': people, 'later': later, 'listed': listed,
+            'entries': entries, 'more': more}
+
+
+def thread_prose(found):
+    later, listed = found['later'], found['listed']
+    print(f'Thread {found["ts"]} in {found["channel"]}, {"a ticket" if is_ticket(found["top"]) else "not a ticket"}, '
+          f'{replies_count(thread_size(found["top"], len(later)))}:')
+    for number, item in enumerate(found['entries']):
+        message = item['message']
         if number == 1 and len(later) > len(listed):
             print(f'  (earlier, not shown: {replies_count(len(later) - len(listed))})')
-        print(f'  {when(message["ts"])} | {people.who(message)}{attached(message)}')
-        print('\n'.join('    ' + line for line in cut(people.plain(message.get('text'), look_up=False), THREAD_LENGTH).split('\n')))
-    if more:
+        print(f'  {when(message["ts"])} | {item["who"]}{attached(message)}')
+        print('\n'.join('    ' + line for line in item['text'].split('\n')))
+    if found['more']:
         print(f'(A long thread: only its first {THREAD_PAGES * 200} messages were read, so the newest are not shown.)')
+
+
+def show_thread(ts):
+    thread_prose(thread_data(ts))
 
 
 def main():

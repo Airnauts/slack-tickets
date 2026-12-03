@@ -592,6 +592,17 @@ class AnswersTests(SlackTestCase):
         self.answers()
         self.assertEqual(sorted(p['user'] for p in self.slack.made('users.info')), [ANN, BEN])
 
+    def test_the_calls_of_a_run_keep_their_order(self):
+        self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'conversations.replies', 'users.info', 'users.info'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [BEN, ANN])
+
+    def test_a_person_posted_tickets_poster_is_looked_up_before_its_replies(self):
+        self.history(ticket(T1, top() + ' <@U0000000003>', user=ANN, bot_id=None, reply_count=3, reply_users=[BOT, ANN, BEN],
+                            latest_reply=self.latest))
+        self.answers()
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [BEN, ANN, BOT])
+
     def test_a_name_without_a_profile_falls_back_to_the_id(self):
         self.thread[2]['user'] = 'U0000000009'
         self.assertIn('U0000000009, ', self.answers())
