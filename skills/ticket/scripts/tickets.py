@@ -14,6 +14,7 @@
   tickets.py --reply <ts> note.txt         dry run of a reply in a thread, a ticket's or any other: shows the message it starts with
   tickets.py --reply <ts> note.txt --post  posts it (a reply outside a ticket's thread starts with "*Reply* (<name>): ")
   tickets.py --close <ts>          marks a ticket closed with a check mark (the top-level message's timestamp)
+  tickets.py --reopen <ts>         takes this app's check mark off a ticket, so it is open again
   tickets.py --check               says which channel and whose token (never prints the token)
   tickets.py --setup               prints the setup steps and the Slack app manifest (needs nothing, calls nobody)
   tickets.py --sources-template    prints the template for the register of client documents
@@ -72,11 +73,12 @@ LINK = re.compile(r'<([a-z][a-z0-9+.-]*:[^|>\s]*)(?:\|[^>]*)?>|(https?://[^\s<>|
 STATE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}').fullmatch
 WORKSPACE = re.compile(r'https://[A-Za-z0-9.-]{1,253}/').fullmatch  # auth.test's url, which is printed: a plain host and nothing else
 JSON_VERSION = 1
+NAMED_STATES = 50  # the callers' own states whose read bound --reopen moves back, at most
 FILES_LISTED = 10  # file names per message in JSON
 ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--reply',
-         '--close')  # the order main() runs them in
+         '--close', '--reopen')  # the order main() runs them in
 FLAGS = frozenset(('--list', '--answers', '--all', '--peek', '--talk', '--thread', '--reply', '--close', '--post', '--check', '--setup',
-                   '--sources', '--sources-template', '--json'))
+                   '--sources', '--sources-template', '--json', '--reopen'))
 CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 LINE_BREAKS = re.compile(r'[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]')
 # Not Cn (unassigned): an old Python's tables would take a new emoji for one.
@@ -902,6 +904,77 @@ def close(ts):
     print(f'Closed {ts}.')
 
 
+def state_names():
+    """The callers' own states kept in the project, in either place, by their file names."""
+    found = set()
+    try:
+        folders = [os.path.dirname(path) for path in state_paths()]
+    except OSError:
+        return []
+    for folder in folders:
+        try:
+            files = [] if os.path.islink(folder) else os.listdir(folder)
+        except OSError:
+            continue
+        for file in files:
+            name = file[len('state-'):-len('.json')] if file.startswith('state-') and file.endswith('.json') else ''
+            if STATE_NAME(name):
+                found.add(name)
+    return sorted(found)
+
+
+def lower_bounds(channel, ts):
+    """Moves the read bound of channel back to ts, never forward, in the shared state and in each caller's own, so a
+    ticket opened again at ts is read from every caller's next command on. Returns the states it could not write and
+    how many named states it left alone."""
+    names, failed = state_names(), []
+    for name in [''] + names[:NAMED_STATES]:
+        state = recall(name)
+        kept = state['oldest_open'].get(channel)
+        if kept and float(kept) > float(ts):  # no bound, or an odd one, already means reading all of the channel
+            state['oldest_open'][channel] = ts
+            if not remember(state, name, say=lambda line: None):
+                failed.append(name or 'shared')
+    return failed, max(len(names) - NAMED_STATES, 0)
+
+
+def reopen(ts):
+    """Takes this token's check mark off a ticket. When the ticket is then open, every state's read bound moves back to
+    it, so --list shows it at once. Its author's check mark stays: a token can take off only its own."""
+    if not TIMESTAMP(ts):
+        sys.exit("Not reopened: the argument is the ticket's timestamp, as printed by --answers (like 1700000000.000100).")
+    channel, tok = channel_id(), token()
+    ticket = ticket_at(ts, tok, channel)
+    if not ticket:
+        sys.exit('Not reopened: that timestamp is not a ticket in this channel.')
+    try:
+        call('reactions.remove', tok, channel=channel, timestamp=ts, name=CLOSED)
+        removed = True
+    except SystemExit as stop:
+        if stop.code != 'reactions.remove: no_reaction':
+            raise
+        removed = False
+    me = identity(tok)
+    marks = {u for r in ticket.get('reactions') or [] if r.get('name') == CLOSED for u in r.get('users') or []}
+    author = ticket.get('user')
+    ours = f"Took this app's check mark off {ts}." if removed else f"This app's check mark was not on {ts}."
+    if not me:  # Slack did not say whose token this is, so the author's check mark cannot be told from ours
+        print(ours)
+        print("Whether its author's check mark is still on it could not be checked: tickets.py --list shows whether it is open.")
+    elif author and author in marks and author not in me:
+        print(ours)
+        print("Still closed by its author's check mark: only its author can take it off, in Slack.")
+        return
+    else:
+        print(f'Reopened {ts}.' if removed else f'Already open {ts}.')
+    failed, left = lower_bounds(channel, ts)
+    if failed:
+        print(f'The read bound could not be moved back for: {", ".join(failed)}. There the ticket may stay off the list '
+              'until tickets.py --answers --all runs.')
+    if left:
+        print(f'The read bound was not moved back for {count(left, "more named state")}.')
+
+
 def answers_data(flags, json_form=False):
     """What --answers shows, and the state to remember after it, for either form. Every lookup is made here, the
     prose's in the order the lines print, so both forms show the same replies under the same names."""
@@ -1365,6 +1438,10 @@ def main():
         if len(args) != 1:
             sys.exit(__doc__)
         close(args[0])
+    elif '--reopen' in flags:
+        if len(args) != 1:
+            sys.exit(__doc__)
+        reopen(args[0])
     elif len(args) == 1:
         post(args[0], flags)
     else:
