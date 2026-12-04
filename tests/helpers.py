@@ -1,7 +1,8 @@
 """Shared pieces for the tests. Nothing here can reach Slack.
 
-In-process tests stub the one function that talks to Slack (tickets.call) and the token lookup (tickets.token),
-and make urllib's urlopen raise, so a path that was missed fails loudly. Command line tests run the script in a
+In-process tests stub the one function that talks to Slack (tickets.call), the one that uploads a file's bytes
+(tickets.open_upload) and the token lookup (tickets.token), and make every way into the network raise, so a path that
+was missed fails loudly. Command line tests run the script in a
 process whose PATH is an empty folder, with no token, so it stops before any network call.
 """
 import contextlib
@@ -11,10 +12,13 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+import urllib.error
 import urllib.request
 from collections import namedtuple
 from unittest import mock
@@ -28,8 +32,11 @@ THIRD_CHANNEL = 'C2222222222'
 ARABIC_INDIC_TS = '\u0661\u0667\u0660\u0660\u0660\u0660\u0660\u0660\u0660\u0660.\u0660\u0660\u0660\u0661\u0660\u0660'
 
 PLEASE = "_Please answer in this message's thread, so the answer stays with the question._"
+UPLOAD_URL = 'https://files.slack.com/upload/v1/TESTONLY'
+FILE_ID = 'F0000000001'
 
-Call = namedtuple('Call', 'method tok read payload')
+Call = namedtuple('Call', 'method tok read payload form', defaults=(False,))
+Sent = namedtuple('Sent', 'url method headers data')
 Result = namedtuple('Result', 'code out')
 
 
@@ -68,6 +75,7 @@ def load_script():
 
 
 tickets = load_script()
+REAL_CALL, REAL_OPEN_UPLOAD, REAL_OPENER_OPEN = tickets.call, tickets.open_upload, urllib.request.OpenerDirector.open
 
 
 def clean_git_environment(ceiling):
@@ -110,12 +118,27 @@ class FakeSlack:
     def __init__(self):
         self.calls = []
         self.answers = {}
+        self.headers = {}
 
     def respond(self, method, *answers):
         self.answers[method] = list(answers)
 
-    def __call__(self, method, tok, read=False, **payload):
-        self.calls.append(Call(method, tok, read, payload))
+    def refuse(self, method, error):
+        """Slack answering ok: false with this error."""
+        def refused(**payload):
+            raise tickets.Refused(f'{method}: {error}', error)
+        self.respond(method, refused)
+
+    def uploads(self, file_id=FILE_ID, url=UPLOAD_URL):
+        """Slack giving an upload address and a file id, and taking the share of any file."""
+        self.respond('files.getUploadURLExternal', {'ok': True, 'upload_url': url, 'file_id': file_id})
+        self.respond('files.completeUploadExternal',
+                     lambda files, **p: {'ok': True, 'files': [{'id': f['id'], 'title': f['title']} for f in json.loads(files)]})
+
+    def __call__(self, method, tok, read=False, form=False, headers=None, **payload):
+        self.calls.append(Call(method, tok, read, payload, form))
+        if headers is not None:
+            headers.update(self.headers.get(method, {}))
         if method not in self.answers:
             raise AssertionError(f'unexpected Slack call: {method} {payload}')
         answers = self.answers[method]
@@ -128,6 +151,21 @@ class FakeSlack:
 
     def methods(self):
         return [c.method for c in self.calls]
+
+
+class FakeUpload:
+    """Stands in for tickets.open_upload: records each request (the lower-cased headers) and answers with status, or raises error."""
+
+    def __init__(self):
+        self.sent, self.status, self.error = [], 200, None
+
+    def __call__(self, request):
+        self.sent.append(Sent(request.full_url, request.get_method(), {k.lower(): v for k, v in request.header_items()}, request.data))
+        if self.error is not None:
+            raise self.error
+        if not 200 <= self.status < 300:
+            raise urllib.error.HTTPError(request.full_url, self.status, 'refused', {}, io.BytesIO())
+        return contextlib.nullcontext(types.SimpleNamespace(status=self.status))
 
 
 class FakeChannel:
@@ -169,7 +207,11 @@ class TicketsTestCase(unittest.TestCase):
         self.slack = FakeSlack()
         self.patch(tickets, 'call', self.slack)
         self.patch(tickets, 'token', lambda: 'xoxb-test')
+        self.upload = FakeUpload()
+        self.patch(tickets, 'open_upload', self.upload)
         self.patch(urllib.request, 'urlopen', side_effect=AssertionError('a test tried to reach the network'))
+        self.patch(urllib.request.OpenerDirector, 'open', side_effect=AssertionError('a test tried to reach the network'))
+        self.patch(socket, 'create_connection', side_effect=AssertionError('a test tried to reach the network'))
         self.patch(sys, 'argv', ['tickets.py'])
         self.sleeps = self.patch(tickets.time, 'sleep')
 

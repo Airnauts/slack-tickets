@@ -50,6 +50,7 @@ import binascii
 import datetime
 import errno
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -123,6 +124,24 @@ TURNED = ('this photo is stored turned, and it would show sideways once its hidd
           'Export it upright, or as a PNG, and attach that')
 CODE = re.compile(r'[0-9a-f]{16}').fullmatch
 NOTHING_POSTED = 'This run posted nothing.'
+FILE_ID = re.compile(r'F[A-Z0-9]{6,31}').fullmatch
+# The bytes of a local file go here, without the token: https on a subdomain of slack.com, nothing else. Never printed or kept.
+UPLOAD_ADDRESS = re.compile(r'https://(?:[a-z0-9-]{1,63}\.)+slack\.com/[A-Za-z0-9._~%/+=:,;@?&-]{0,2000}').fullmatch
+UNSURE = (SystemExit, OSError, http.client.HTTPException)  # a call that may or may not have reached Slack
+FILE_REFUSALS = {
+    'missing_scope': 'the app lacks files:write; tickets.py --setup says how to add it',
+    'slack_connect_file_upload_sharing_blocked': 'the channel is shared with another organization, which does not take files from apps',
+    'slack_connect_blocked_file_type': 'the channel is shared with another organization, which does not take this type of file',
+    'file_type_not_allowed': 'the workspace does not take this type of file',
+    'blocked_file_type': 'the workspace does not take this type of file',
+    'file_uploads_disabled': 'the workspace does not allow uploads',
+    'file_uploads_except_images_disabled': 'the workspace allows only images, and Slack did not take this one as one',
+    'file_upload_size_restricted': 'the workspace limits the size of uploads',
+    'storage_limit_reached': "the workspace's file storage is full",
+    'not_in_channel': 'the app is not in the channel: /invite @<the app>',
+    'channel_not_found': 'Slack cannot find the channel, or the app is not in it',
+    'invalid_arguments': "Slack did not take the call's arguments; tell the script's maintainers",
+}
 # The skill's own folder. realpath, so a symlinked script or skill folder still finds the files beside it.
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SETUP_FILES = (('The setup steps', 'references/setup.md'), ('The Slack app manifest', 'assets/slack-app-manifest.yaml'))
@@ -234,20 +253,34 @@ def setup():
         show_file(title, name)
 
 
-def call(method, tok, read=False, **payload):
-    """One Slack call. Reading methods take their arguments in the address, writing ones as JSON."""
+class Refused(SystemExit):
+    """A call Slack answered with ok: false. It stops the run as any failed call does; error is Slack's own word."""
+
+    def __init__(self, message, error):
+        super().__init__(message)
+        self.error = error
+
+
+def call(method, tok, read=False, form=False, headers=None, **payload):
+    """One Slack call. Reading methods take their arguments in the address, the files methods as a form, other writing ones
+    as JSON. headers, when given, is a dict that receives the response's headers, named in lower case."""
     url = f'https://slack.com/api/{method}'
-    headers = {'Authorization': f'Bearer {tok}'}
+    sent = {'Authorization': f'Bearer {tok}'}
     data = None
     if read:
         url += '?' + urllib.parse.urlencode(payload)
+    elif form:
+        data = urllib.parse.urlencode(payload).encode('ascii')
+        sent['Content-Type'] = 'application/x-www-form-urlencoded'
     else:
         data = json.dumps(payload).encode('utf-8')
-        headers['Content-Type'] = 'application/json; charset=utf-8'
+        sent['Content-Type'] = 'application/json; charset=utf-8'
     for _ in range(4):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=30) as response:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=sent), timeout=30) as response:
                 body = json.loads(response.read().decode('utf-8'))
+                if headers is not None:
+                    headers.update((key.lower(), value) for key, value in response.headers.items())
         except urllib.error.HTTPError as error:
             if error.code == 429:
                 time.sleep(int(error.headers.get('Retry-After', '5')))
@@ -261,7 +294,7 @@ def call(method, tok, read=False, **payload):
                 hint = f' (the app needs one of the scopes {body["needed"]}; add it and reinstall the app)'
             elif body.get('error') in ('not_in_channel', 'channel_not_found'):
                 hint = ' (invite the app to the channel: /invite @<the app>)'
-            sys.exit(f'{method}: {body.get("error", "unknown error")}{hint}')
+            raise Refused(f'{method}: {body.get("error", "unknown error")}{hint}', body.get('error'))
         return body
     sys.exit(f'{method}: rate limited too many times')
 
@@ -765,6 +798,69 @@ def check_code(flags, code, what):
                  'Run the dry run again and show it.')
 
 
+def refusal(word):
+    """Slack's error word for a file call and what it means. Only a plain word is printed: it is Slack's text."""
+    word = word if isinstance(word, str) and re.fullmatch(r'[a-z0-9_]{1,60}', word) else 'unknown_error'
+    return f'{word}: {FILE_REFUSALS[word]}' if word in FILE_REFUSALS else word
+
+
+def reason(stop):
+    """Why a call that may have reached Slack stopped, for a line a person reads: the call's own words, else the kind of error."""
+    return str(stop.code) if isinstance(stop, SystemExit) else type(stop).__name__
+
+
+class Stay(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: the bytes of a local file go only to the address that was checked."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def open_upload(request):
+    """The one request that carries an image's bytes."""
+    return urllib.request.build_opener(Stay).open(request, timeout=60)
+
+
+def upload(tok, image):
+    """Slack's first two steps: an address for the image, then its bytes, sent there without the token (the address is the
+    credential). The file stays private to the app until share(). Returns its id, or stops with 'Not posted:' before
+    anything of this run is posted."""
+    try:
+        got = call('files.getUploadURLExternal', tok, form=True, filename=image['name'], length=len(image['data']))
+    except Refused as stop:
+        sys.exit(f'Not posted: Slack would not take the image ({refusal(stop.error)}). {NOTHING_POSTED}')
+    except UNSURE as stop:
+        sys.exit(f'Not posted: the image could not be uploaded ({reason(stop)}). {NOTHING_POSTED}')
+    address, file_id = got.get('upload_url'), got.get('file_id')
+    if not (isinstance(address, str) and UPLOAD_ADDRESS(address)):
+        sys.exit(f'Not posted: Slack gave an upload address that is not https on slack.com, so the image was not sent. {NOTHING_POSTED}')
+    if not (isinstance(file_id, str) and FILE_ID(file_id)):
+        sys.exit(f'Not posted: Slack gave no usable file id, so the image was not sent. {NOTHING_POSTED}')
+    request = urllib.request.Request(address, data=image['data'], headers={'Content-Type': 'application/octet-stream'}, method='POST')
+    try:
+        with open_upload(request) as response:
+            status = response.status
+    except urllib.error.HTTPError as error:  # a redirect lands here too, since none is followed
+        status = error.code
+        error.close()
+    except (OSError, ValueError) as error:  # a timeout is an OSError
+        sys.exit(f'Not posted: the image could not be sent to {urllib.parse.urlsplit(address).hostname} ({type(error).__name__}). '
+                 f"An agent's sandbox must allow that host. {NOTHING_POSTED}")
+    if status != 200:
+        sys.exit(f'Not posted: the upload address answered HTTP {status}, not 200. {NOTHING_POSTED}')
+    return file_id
+
+
+def share(tok, file_id, name, channel, thread):
+    """Slack's third step, allowed once per file: the uploaded image into the thread. True when Slack's answer names this
+    file, False when it says ok without naming it (whether it shows is then not known). Raises Refused when Slack refuses;
+    any other failure is raised as call() raises it."""
+    body = call('files.completeUploadExternal', tok, form=True, files=json.dumps([{'id': file_id, 'title': name}]),
+                channel_id=channel, thread_ts=thread)
+    files = body.get('files')
+    return isinstance(files, list) and any(isinstance(f, dict) and f.get('id') == file_id for f in files)
+
+
 def details_text(t):
     """The Details as posted: the batch's own text, then, when the ticket has a route, the line that names it last."""
     route = t.get('route')
@@ -1190,8 +1286,6 @@ def reply(ts, path, flags):
     channel, name = channel_id(), state_name()
     code = post_code(['reply', channel, ts, text, image['name'], image['sha256']]) if image else None
     check_code(flags, code, 'reply')
-    if image and '--post' in flags:
-        sys.exit(f'Not posted: this version cannot upload an image yet. {NOTHING_POSTED}')
     try:
         tok = token()
     except SystemExit:
@@ -1227,8 +1321,24 @@ def reply(ts, path, flags):
             print('--- the image, in the thread after the reply\n' + '\n'.join(image_lines(image, given)) + f'\nPost code: {code}')
         print(f'\nDry run for {channel}, nothing posted. Add --post{" --code=" + code if code else ""} to post.')
         return
+    file_id = upload(tok, image) if image else None  # before the text: a refused upload stops the run with nothing posted
     sent = call('chat.postMessage', tok, channel=channel, thread_ts=ts, text=text, unfurl_links=False, unfurl_media=False)
     print(f'{target}\nReplied in the thread of {ts} ({sent["ts"]}).')
+    if image:
+        sys.stdout.flush()
+        where = permalink(people.own, channel, ts) or f'the thread of {ts}'
+        again = 'Do not run this command again: it would post the reply a second time.'
+        try:
+            taken, why = share(tok, file_id, image['name'], channel, ts), 'Slack answered without naming the file'
+        except Refused as stop:
+            sys.exit(f'Not attached: Slack refused to share the image ({refusal(stop.error)}). The reply was posted, the image was not. '
+                     f'Drag the file into the thread by hand: {where}. {again}')
+        except UNSURE as stop:
+            taken, why = False, reason(stop)
+        if not taken:
+            sys.exit(f'Not attached: it is not known whether the image reached the thread ({why}). The reply was posted. '
+                     f'Look at {where}, and drag the file in by hand if it is missing. {again}')
+        print(f'Attached {image["name"]} to the thread of {ts} (Slack shows it once it has processed it: {where}).')
 
 
 def same_author(one, other):

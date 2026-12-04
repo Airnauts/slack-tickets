@@ -671,13 +671,6 @@ class PostCodeTests(AttachTestCase):
         self.assertNotIn(code, result.code + result.out)
         self.assertEqual(self.slack.calls, [])
 
-    def test_a_correct_code_still_posts_nothing_in_this_version(self):
-        code, path = self.dry()
-        self.slack.calls.clear()
-        result = self.attach(path, '--post', f'--code={code}')
-        self.assertEqual((result.code, result.out), (CANNOT_UPLOAD, ''))
-        self.assertEqual(self.slack.calls, [])
-
     def test_a_batch_post_with_an_image_is_bound_to_its_code_and_posts_nothing(self):
         path = self.save('shot.png', ImageBytes.png()[0])
         batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
