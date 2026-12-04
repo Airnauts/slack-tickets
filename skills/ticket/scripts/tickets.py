@@ -39,6 +39,7 @@ Results go to batch.result.json beside the batch. What --answers and --talk alre
 was, is kept in .slack-tickets/state.json in the project (the main checkout, when run in a git worktree).
 """
 import datetime
+import errno
 import io
 import json
 import os
@@ -278,11 +279,32 @@ def count(number, noun):
     return f'{number} {noun}' + ('' if number == 1 else 's')
 
 
-def save(path, value):
+def open_to_replace(path):
+    """path opened for writing, and emptied only once it passes what reading a state file asks: no link, no waiting on a pipe
+    (opening one for writing blocks until something reads it), and a plain file of one name and at most 1 MB."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags, 0o666)
+    except OSError as error:
+        if error.errno == errno.ENXIO:  # a pipe nobody reads, or a socket
+            raise OSError(0, 'not a plain file') from error
+        raise
+    try:
+        refusal = why_not(os.fstat(fd))
+        if refusal:
+            raise OSError(0, refusal)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, 'w', encoding='utf-8')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def save(path, value, guarded=False):
     text = io.StringIO()
     json.dump(value, text, indent=2)  # before the file is opened: a value JSON cannot hold must not truncate it
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as out:
+    with (open_to_replace(path) if guarded else open(path, 'w', encoding='utf-8')) as out:
         out.write(text.getvalue())
 
 
@@ -436,7 +458,7 @@ def write_state(path, state):
         pass
     if git_exit(os.path.dirname(folder), 'check-ignore', '-q', '--', '.slack-tickets/' + os.path.basename(path)) == 1:
         raise OSError(0, 'git would not ignore it')
-    save(path, state(path) if callable(state) else state)
+    save(path, state(path) if callable(state) else state, guarded=True)
 
 
 def remember(state, name='', say=print):
@@ -1020,28 +1042,52 @@ def lowered(path, channel, ts):
 
 
 def lower_state(name, channel, ts):
-    """Moves the read bound of channel back to ts in every place the state is kept that holds a later one. Whether every
-    such place was moved: a file that cannot be read or written costs that state and no other, and is left as it was."""
+    """Moves the read bound of channel back to ts in every place the state is kept that holds a later one. Returns '' when it
+    is moved, or needs no move, 'here' when the shared place could not be written and only this checkout's own copy took it, and
+    'failed' when no place gives the bound on a merged read, whatever could not be read or written. A file that cannot be
+    read or written costs that state and no other, and is left as it was."""
     try:
         paths = state_files(name)
     except Exception:  # the current folder may be gone
-        return False
-    moved = True
-    for path in paths:
-        try:  # a place with no bound, or an odd one, already means reading all of the channel
-            if float(read_state(path)['bounds'].get(channel) or 0) > float(ts):
-                write_state(path, lambda found: lowered(found, channel, ts))
+        return 'failed'
+    gives = unread = blocked = shared_blocked = wrote = False
+    for number, path in enumerate(paths):
+        try:
+            held = read_state(path)['bounds'].get(channel)
         except Exception:
-            moved = False
-    return moved
+            unread = True
+            continue
+        if held is None:
+            continue
+        if float(held or 0) > float(ts):  # a place with no bound, or an odd one, already means reading all of the channel
+            try:
+                write_state(path, lambda found: lowered(found, channel, ts))
+                wrote = True
+            except Exception:
+                blocked, shared_blocked = True, shared_blocked or number == 0
+                continue
+        gives = True
+    if blocked and not gives and len(paths) > 1:  # the earlier bound wins in a merged read, so this checkout's copy is enough
+        try:
+            write_state(paths[1], lambda found: lowered(found, channel, ts))
+            gives = wrote = True
+        except Exception:
+            pass
+    if not gives and (blocked or unread):
+        return 'failed'
+    return 'here' if shared_blocked and wrote else ''
 
 
 def lower_bounds(channel, ts):
     """Moves the read bound of channel back to ts, never forward, in the shared state and in each caller's own, so a
-    ticket opened again at ts is read from every caller's next command on. Returns the states it could not move and
-    the named states it left alone, past the first NAMED_STATES."""
+    ticket opened again at ts is read from every caller's next command on. Says which states only this checkout's copy took.
+    Returns the states it could not move and the named states it left alone, past the first NAMED_STATES."""
     names = state_names()
-    return [name or 'shared' for name in [''] + names[:NAMED_STATES] if not lower_state(name, channel, ts)], names[NAMED_STATES:]
+    moved = [(name or 'shared', lower_state(name, channel, ts)) for name in [''] + names[:NAMED_STATES]]
+    here = [name for name, result in moved if result == 'here']
+    if here:
+        print(f'The read bound was moved back in this checkout only for: {", ".join(here)}.')
+    return [name for name, result in moved if result == 'failed'], names[NAMED_STATES:]
 
 
 def reopen(ts):

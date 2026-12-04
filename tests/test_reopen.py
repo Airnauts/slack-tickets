@@ -551,6 +551,111 @@ class StatePlacesTests(BoundFixture):
         self.assertEqual(self.held(self.tree, 'state.json'), {CHANNEL: self.at(30)})
         self.assertFalse(os.path.exists(os.path.join(self.tree, '.slack-tickets', 'state-w.json')))
 
+    # A sandbox may not write to the main checkout: the worktree's own copy then takes the lowered bound, and the merged
+    # read picks it since the earlier bound wins.
+    WORDS = 'The read bound was moved back in this checkout only for: {}.\n'
+
+    def main_unwritable(self):
+        real, main = self.tickets.write_state, os.path.realpath(self.repo) + os.sep
+
+        def write_state(path, state):
+            if os.path.realpath(path).startswith(main):
+                raise PermissionError(13, 'read-only')
+            return real(path, state)
+        self.patch(self.tickets, 'write_state', write_state)
+
+    def nothing_writable(self):
+        self.patch(self.tickets, 'write_state', side_effect=PermissionError(13, 'read-only'))
+
+    def own(self, name):
+        return os.path.join(self.tree, '.slack-tickets', name)
+
+    def test_a_copy_is_made_in_this_checkout_when_the_shared_state_cannot_be_written(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.main_unwritable()
+        self.assertNotIn('Old one?', self.run_main('--list').out)
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n' + self.WORDS.format('shared'))
+        self.assertEqual(self.held(self.repo, 'state.json'), {CHANNEL: self.at(2)})
+        self.assertEqual(self.read_json(self.own('state.json')), {'oldest_open': {CHANNEL: old}})
+        self.assertIn('Old one?', self.run_main('--list').out)
+
+    def test_a_named_state_and_the_shared_one_are_each_given_a_copy(self):
+        old = self.old_ticket()
+        for name in ('state.json', 'state-w.json'):
+            self.place(self.repo, name, self.at(2))
+        self.main_unwritable()
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n' + self.WORDS.format('shared, w'))
+        for name in ('state.json', 'state-w.json'):
+            self.assertEqual(self.held(self.tree, name), {CHANNEL: old})
+        os.environ['SLACK_TICKETS_STATE'] = 'w'
+        self.assertIn('Old one?', self.run_main('--list').out)
+
+    def test_a_copy_that_holds_a_later_bound_is_lowered_and_nothing_else_in_it_changes(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        planted = {'seen': {T1: T2}, 'names': {'U1': 'Ann'}, 'oldest_open': {CHANNEL: self.at(5), OTHER_CHANNEL: self.at(3)}}
+        self.write_json(os.path.join(self.tree, '.slack-tickets', 'state.json'), planted)
+        self.main_unwritable()
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n' + self.WORDS.format('shared'))
+        self.assertEqual(self.read_json(self.own('state.json')), dict(planted, oldest_open={CHANNEL: old, OTHER_CHANNEL: self.at(3)}))
+
+    def test_a_copy_that_holds_no_bound_for_the_channel_is_given_one(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.write_json(os.path.join(self.tree, '.slack-tickets', 'state.json'), {'seen': {}, 'names': {}, 'oldest_open': {OTHER_CHANNEL: self.at(3)}})
+        self.main_unwritable()
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n' + self.WORDS.format('shared'))
+        self.assertEqual(self.held(self.tree, 'state.json'), {CHANNEL: old, OTHER_CHANNEL: self.at(3)})
+
+    def test_a_copy_that_already_holds_an_earlier_bound_is_left_alone_and_nothing_is_said(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.place(self.tree, 'state.json', self.at(30))
+        self.main_unwritable()
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+        self.assertEqual(self.held(self.tree, 'state.json'), {CHANNEL: self.at(30)})
+
+    def test_a_state_is_named_when_neither_place_can_be_written(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.nothing_writable()
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\nThe read bound could not be moved back for: shared. '
+                                                              'There the ticket may stay off the list until tickets.py --answers --all runs.\n')
+        self.assertFalse(os.path.exists(self.own('state.json')))
+
+    def test_a_state_is_named_when_the_copy_cannot_be_written_either(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.place(self.repo, 'state-w.json', self.at(2))
+        os.makedirs(self.own('state-w.json'))
+        self.main_unwritable()
+        self.assertEqual(self.run_main('--reopen', old).out,
+                         f'Reopened {old}.\n' + self.WORDS.format('shared') + 'The read bound could not be moved back for: w. '
+                         'There the ticket may stay off the list until tickets.py --answers --all runs.\n')
+
+    def test_a_writable_shared_state_gets_no_copy_in_this_checkout(self):
+        old = self.old_ticket()
+        for name in ('state.json', 'state-w.json'):
+            self.place(self.repo, name, self.at(2))
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+        self.assertFalse(os.path.exists(os.path.join(self.tree, '.slack-tickets')))
+        self.assertEqual(self.held(self.repo, 'state.json'), {CHANNEL: old})
+
+    def test_a_shared_state_lowered_and_a_copy_that_cannot_be_is_not_said_to_be_here_only(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.place(self.tree, 'state.json', self.at(2))
+        real = self.tickets.write_state
+
+        def write_state(path, state):
+            if os.path.realpath(path).startswith(os.path.realpath(self.tree) + os.sep):
+                raise PermissionError(13, 'read-only')
+            return real(path, state)
+        self.patch(self.tickets, 'write_state', write_state)
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+        self.assertEqual(self.held(self.repo, 'state.json'), {CHANNEL: old})
+
 
 class StateNamesTests(BoundFixture):
     """Which named states --reopen looks at, and what it says about the ones it does not."""
