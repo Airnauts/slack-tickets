@@ -13,15 +13,19 @@ machine's name, a place or a document's history, and the channel includes people
 
 The script attaches one image per ticket or reply, and only a PNG or a JPEG whose first bytes and name agree, of at most
 10 MB, a plain file with one name, read once, through no symbolic link and by no path with a part that starts with a dot
-(inside the project only the parts below its top folder count, so a file in a Claude Code worktree is fine). It keeps
-only the parts that draw the picture, by an allow-list, and sends the result as image-1.png or image-1.jpg. A JPEG stored
-turned is refused, since without its Exif it would show sideways. The dry run shows facts about the file, never its
-content, and a post code: a hash over every text and the exact bytes that will be sent. A post that carries an image
-needs that code, so it sends what the dry run showed or nothing. The image is uploaded, still private, before any text
-is posted, so a missing permission stops the run with nothing posted. It is shared into the thread last, and a batch
-records that step before it is made, so it is never made twice. The bytes go only to an https address on slack.com that
-Slack gave for that file, with no token and no redirect followed. The skill attaches an image only when the user named
-the file or asked in the conversation for it to be made, and has the agent and the user look at it first.
+(one prefix is exempt: when git reports the current checkout's top folder as <dir>/.claude/worktrees/<name>, its .claude
+and worktrees parts do not count for a file below it, so a file in a Claude Code worktree is fine). The rule is applied
+to the path as written, to its real path and to the path of the file that was opened. It keeps only the parts that draw
+the picture, by an allow-list, and sends the result as image-1.png or image-1.jpg. A JPEG stored turned is refused,
+since without its Exif it would show sideways. The dry run shows facts about the file, never its content, and a post
+code: a hash over every text, the exact bytes that will be sent and what the batch's result file records. A post that
+carries an image needs that code, so it sends what the dry run showed or nothing. A result file is trusted only for this
+run's channel and for timestamps: a record that names another channel stops the run. The image is uploaded, still
+private, before any text is posted, so a missing permission stops the run with nothing posted. It is shared into the
+thread last, and a batch records that step before it is made, so it is never made twice. The bytes go only to an https
+address on slack.com that Slack gave for that file, with no token and no redirect followed. The skill attaches an image
+only when the user named the file or asked in the conversation for it to be made, and has the agent and the user look at
+it first.
 
 ## Consequences
 
@@ -35,6 +39,10 @@ on files.slack.com, without the token. An agent's sandbox has to allow it.
 
 The code binds a post to a dry run, not to a user's look: an agent could run a dry run nobody saw. The user's go for
 what was shown stays the gate, and with a broad allow rule it is the only one, as ADR-0002 says.
+
+The gates are the type and path rules, the stripping, the dry run and the user's go. The post code guards against a
+change between the dry run and the post and is not an authorization. A crafted image file can carry other data in its
+picture, which no rule here detects: any PNG or JPEG the user can read, outside dot folders, can be sent.
 
 Removing the colour profile can shift colours slightly. When the text went out and the image did not, the script says
 so and where to drag the file by hand, and a reply is never run again.

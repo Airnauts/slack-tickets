@@ -124,9 +124,11 @@ for one reply at a time: Claude declines a standing "answer these as they come i
 post each ask you too, unless your own settings already allow them. A reply posts as soon as you approve it, with no
 draft to send by hand, so if your settings allow every `python3` command, nothing else asks before a post. To keep an
 ask, add `Bash(python3 *tickets.py* --post*)` under `permissions.ask` in your own settings; an ask rule wins over a
-broader allow rule. The rule catches the usual spelling of a post only, so treat it as a second look, not a lock, and
-add rules for `--close` and `--reopen` too. A check marks what it reports as shown; if nobody read that report,
-`tickets.py --answers --all` and `tickets.py --talk --all` show it again.
+broader allow rule. With image attachments this rule is what makes sure a person sees the dry run before a file leaves
+the machine, for a user whose settings allow every `python3` command; the rule shown already covers a post with an
+image, since it has `--post`. The rule catches the usual spelling of a post only, so treat it as a second look, not a
+lock, and add rules for `--close` and `--reopen` too. A check marks what it reports as shown; if nobody read that
+report, `tickets.py --answers --all` and `tickets.py --talk --all` show it again.
 
 To repeat it in Claude Code, for example every 30 minutes: `/loop 30m /slack-tickets:ticket check`. The loop runs only
 while that session is open, and ends after 30 days. Another agent runs the same check from its own scheduler. Without a
@@ -151,23 +153,31 @@ for it to be made. A batch ticket takes `"attach": "<path>"` (a relative path is
 `--reply` takes `--attach=<path>`.
 
 - **What can be attached.** A PNG, or a `.jpg` or `.jpeg` file, whose bytes match its name: a plain file with one
-  name, at most 10 MB, reached through no symbolic link, and in no folder whose name starts with a dot (inside the
-  project only the folders below its top folder count, so a file in a Claude Code worktree is fine). A photo stored
+  name, at most 10 MB, reached through no symbolic link, and in no folder whose name starts with a dot. The one
+  exception is a Claude Code worktree: when git reports the project's top folder as `<dir>/.claude/worktrees/<name>`,
+  those two folders do not count for a file below it, and `.git`, `.claude` and `.env` in it still do. The rule is
+  applied to the path as written, to its real path and to the path of the file the script opened. A photo stored
   turned is refused: export it upright, or as a PNG.
 - **What is removed.** The script keeps only the parts that draw the picture and drops the hidden ones an image can
   carry: text, dates, camera and location data, colour profiles and thumbnails. The image goes out as `image-1.png` or
   `image-1.jpg`, into the thread after the Details (or after the reply's text), never onto the question itself.
-- **The post code.** The dry run shows facts about the file, never its content (`File:`, `Type:`, `Removed:`, `Posted
-  as:`), and a `Post code:`. The post needs `--post --code=<code>` with that code, so it sends what the dry run showed
-  or nothing: a wrong or missing code posts nothing and does not print the right one. The image is uploaded, still
-  private, before any text is posted, so a refused upload stops the run with nothing posted. A line that starts with
-  `Not attached:` means the text went out and the image did not; it says where to drag the file by hand. After it, a
-  `--reply` is never run again, since that would post the reply twice.
+- **The post code.** The dry run shows facts about the file, never its content (`File:`, which also names the real file
+  when that differs from the path given, `Type:`, `Removed:`, `Posted as:`), and a `Post code:`. The post needs `--post
+  --code=<code>` with that code. The code ties a post to a dry run: if the file or a text changed since, nothing is
+  posted, and a wrong or missing code posts nothing and does not print the right one. It does not show that a person saw
+  the dry run. It also covers what `batch.result.json` records, so a rerun after a stop needs a new dry run and its
+  code. A result file that holds a record for another channel, or one with a timestamp that is not one, stops the run,
+  the dry run too: moving that file away posts the batch from the start, every ticket again. The image is uploaded,
+  still private, before any text is posted, so a refused upload stops the run with nothing posted. A line that starts
+  with `Not attached:` means the text went out and the image did not; it says where to drag the file by hand. After it,
+  a `--reply` is never run again, since that would post the reply twice.
 - **The permission.** It needs the app's `files:write` scope, which an app made from an older manifest does not have.
   `tickets.py --check` says on its last line whether the app has it (`Attaching images: yes.` or `no`), and the setup
   steps ("Images (optional)", in `tickets.py --setup`) say how to add it and reinstall the app. A workspace that
   approves apps needs an admin again. The file's bytes go to an address on `files.slack.com` that Slack gives for each
   upload, without the token, so an agent's sandbox has to allow that host too.
+- **What can be sent.** Any PNG or JPEG you can read that is outside dot folders. Nothing checks what a picture shows
+  or what an image file was made from: a crafted image file can carry other data, and no rule here detects it.
 - **What nothing checks.** What a picture shows. Claude looks at it first and says in one line what it shows, and you
   look at it before you say yes: another client's data or a secret on the screen is on you both.
 - **Without the token** no file goes through the Slack connector. Claude posts or drafts the text, and you drag the
@@ -193,8 +203,9 @@ not start with a dot. Then:
 5. In Slack, check that the top-level message has no image, that the Details ends with the `Tracked in` line, and that
    `image-1.png` sits right after the Details. Download it and check that `shasum -a 256` starts with the 12 characters
    after `sha256` in the dry run. Check that `batch.result.json` says `"file_share": "done"`.
-6. Run the same `--post --code=` again. Expect only the link line and `Posted 1 ticket.`, and nothing new in Slack. The
-   image file must still be in place.
+6. Run the dry run again: it marks the ticket `already posted` and prints a new post code, since the result file now
+   records the post. Run `--post --code=` with that new code. Expect only the link line and `Posted 1 ticket.`, and
+   nothing new in Slack. The image file must still be in place.
 7. Run `tickets.py --list --channel=<test>`. Expect `thread 2, no reply yet` and no `NEW`.
 8. Run `tickets.py --answers --channel=<test>` twice. Expect `No new replies.` both times. If the image shows as a reply,
    run `tickets.py --thread <ts> --json` and note its `user`, `bot_id`, `text` and `files`.
