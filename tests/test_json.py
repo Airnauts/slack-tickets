@@ -8,26 +8,29 @@ import io
 import json
 import re
 import os
+import subprocess
+import sys
 import unittest
+from unittest import mock
 
-from helpers import CHANNEL, ROOT, run_cli
-from test_conversation import (ASK, HIDDEN, KIM, OLD, OTHER_APP, OWN, STATE, THEIRS, ConversationTestCase, at,
+from helpers import CHANNEL, ROOT, SCRIPT, run_cli, tickets
+from test_conversation import (ASK, EVE, HIDDEN, KIM, OLD, OTHER_APP, OWN, STATE, THEIRS, ConversationTestCase, at,
                                ours)
 from test_list_answers import ANN, APP, BEN, BOT, CLOSED_BY_US, STRANGERS, T1, T2, T3, said, ticket, top
 
 NULL = type(None)
 S, I, B, OS, OB = str, int, bool, (str, NULL), (bool, NULL)
 POSTER = {'user_id': OS, 'bot_id': OS, 'name': OS, 'app': B, 'this_app': OB}
-TICKET = {'ts': S, 'permalink': OS, 'closed': B, 'question': S, 'urgency': OS, 'asked_by': OS, 'posted_by': POSTER,
+TICKET = {'ts': OS, 'permalink': OS, 'closed': B, 'question': S, 'urgency': OS, 'asked_by': OS, 'posted_by': POSTER,
           'reply_count': I, 'latest_reply': OS, 'others_replied': B, 'news': B}
-MESSAGE = {'ts': S, 'user_id': OS, 'bot_id': OS, 'name': S, 'this_app': OB, 'text': S, 'files': [S], 'files_not_listed': I}
+MESSAGE = {'ts': OS, 'user_id': OS, 'bot_id': OS, 'name': OS, 'this_app': OB, 'text': S, 'files': [S], 'files_not_listed': I}
 SIDED = dict(MESSAGE, side=S, through_app=B)
 HEAD = {'version': I, 'command': S, 'channel': S}
 SCHEMA = {
     'list': dict(HEAD, state=OS, read_from=OS, open=I, tickets=[TICKET], lookalikes=I, conversation=I),
     'answers': dict(HEAD, state=OS, all=B, peek=B, read_from=OS, open=I,
                     tickets=[dict(TICKET, replies=[MESSAGE], hints=[MESSAGE])], lookalikes=I),
-    'talk': dict(HEAD, state=OS, all=B, peek=B, threads=[{'ts': S, 'permalink': OS, 'last_word': S, 'reply_count': I,
+    'talk': dict(HEAD, state=OS, all=B, peek=B, threads=[{'ts': OS, 'permalink': OS, 'last_word': S, 'reply_count': I,
                  'may_answer_ticket': OS, 'first': SIDED, 'replies': [SIDED], 'earlier_not_shown': I, 'new_not_shown': I,
                  'long_thread': B, 'new_read': I}], older_not_shown=I, not_read_yet=I, last_word_outside_or_unknown=I,
                  still_waiting=I, left_window=I, left_window_ts=[S]),
@@ -317,6 +320,64 @@ class AnswersJsonTests(JsonTestCase):
         self.assertEqual((doc['command'], doc['error']), ('answers', 'users.info: missing_scope'))
         self.assertFalse(os.path.exists(STATE))
 
+    def test_a_failed_lookup_of_the_poster_leaves_its_name_null_and_the_document_whole(self):
+        def refuse_the_app(user, **payload):
+            if user == BOT:
+                raise SystemExit('users.info: missing_scope')
+            return self.profile(user)
+        self.add(ticket(T1), said(r(2), ANN, 'Yes'))
+        self.add(ticket(T3, top('Next?')), said(r(5), ANN, 'No'))
+        self.slack.respond('users.info', refuse_the_app)
+        first, second = self.answers_doc()['tickets']
+        self.assertEqual([(t['posted_by']['user_id'], t['posted_by']['name']) for t in (first, second)], [(BOT, None), (BOT, None)])
+        self.assertEqual([t['replies'][0]['name'] for t in (first, second)], ['Ann Client', 'Ann Client'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')].count(BOT), 1)
+        self.assertEqual(self.state()['seen'], {T1: r(2), T3: r(5)})
+
+    def test_a_failed_lookup_of_the_replies_authors_still_stops_the_document(self):
+        self.add(ticket(T1), said(r(2), ANN, 'Yes'))
+        self.refuse_lookups('missing_scope')
+        self.matches(self.answers_doc(code=1), 'error')
+        self.assertFalse(os.path.exists(STATE))
+
+    def test_a_name_that_is_not_known_is_null_and_the_plain_output_keeps_someone(self):
+        self.add(ticket(T3, top('Posted by a stranger?'), user=EVE, bot_id=None), said(r(30), EVE, 'Hello'))
+        self.add(ticket(T1, top('Unanswered?')))
+        self.add(said(r(5), EVE, 'Is this open?'))
+        prose = self.run_main('--answers', '--peek').out
+        self.assertIn('(someone)', prose)
+        self.assertIn('    someone, ', prose)
+        self.assertIn('> someone, ', prose)
+        first, second = self.answers_doc('--peek')['tickets']
+        self.assertEqual((first['ts'], second['ts']), (T1, T3))
+        self.assertEqual((second['posted_by']['name'], second['replies'][0]['name'], first['hints'][0]['name']), (None, None, None))
+        self.assertEqual(first['hints'][0]['user_id'], EVE)
+
+    def test_a_note_about_the_state_never_goes_to_stdout(self):
+        self.fill_channel()
+        self.patch(self.tickets, 'write_state', side_effect=OSError(0, 'x'))
+        with mock.patch.object(sys, 'stderr', None):
+            result = self.run_main('--answers', '--json')
+        self.assertIsNone(result.code)
+        self.assertEqual(result.out.count('\n'), 1, result.out)
+        self.matches(json.loads(result.out), 'answers')
+
+    def test_a_stderr_that_refuses_does_not_stop_the_run_or_change_its_document(self):
+        self.fill_channel()
+        self.patch(self.tickets, 'write_state', side_effect=OSError(0, 'x'))
+        with contextlib.redirect_stderr(Refuses()):
+            result = self.run_main('--answers', '--json')
+        self.assertIsNone(result.code)
+        self.matches(json.loads(result.out), 'answers')
+
+    def test_a_stderr_that_refuses_does_not_stop_a_talk_either(self):
+        self.add(said(ASK, ANN, 'Which?'))
+        self.patch(self.tickets, 'write_state', side_effect=OSError(0, 'x'))
+        with contextlib.redirect_stderr(Refuses()):
+            result = self.run_main('--talk', '--json')
+        self.assertIsNone(result.code)
+        self.assertEqual(len(json.loads(result.out)['threads']), 1)
+
     def test_every_reply_says_whether_this_app_wrote_it(self):
         self.add(ticket(T1), ours(r(1)), said(r(2), ANN, 'Yes'))
         replies = self.answers_doc('--all')['tickets'][0]['replies']
@@ -394,17 +455,119 @@ class HostileTextTests(JsonTestCase):
         reply = self.answers_doc()['tickets'][0]['replies'][0]
         self.assertEqual(reply['name'], 'n' * 80 + '...')
 
-    def test_file_names_are_one_line_cut_and_at_most_ten_are_listed(self):
-        files = [{'name': 'f' * 200}, {'title': 'Only a title'}, {'name': 'two\nlines'}, 'junk'] + [{'name': f'n{n}'} for n in range(21)]
+    def test_file_names_are_one_line_cut_and_at_most_five_are_listed(self):
+        files = [{'name': 'f' * 200}, {'title': 'Only a title'}, {'name': 'two\nlines'}, 'junk', {'name': 'n4'}] + [{'name': f'n{n}'} for n in range(20)]
         self.add(ticket(T1), dict(said(r(2), ANN, 'Files'), files=files))
         reply = self.answers_doc()['tickets'][0]['replies'][0]
-        self.assertEqual(reply['files'][:4], ['f' * 80 + '...', 'Only a title', 'two lines', ''])
-        self.assertEqual((len(reply['files']), reply['files_not_listed']), (10, 15))
+        self.assertEqual(reply['files'], ['f' * 60 + '...', 'Only a title', 'two lines', '', 'n4'])
+        self.assertEqual(reply['files_not_listed'], 20)
 
     def test_files_that_are_not_a_list_are_none(self):
         self.add(ticket(T1), dict(said(r(2), ANN, 'Files'), files='F1'), dict(said(r(3), ANN, 'More'), files=[]))
         replies = self.answers_doc()['tickets'][0]['replies']
         self.assertEqual([(m['files'], m['files_not_listed']) for m in replies], [([], 0), ([], 0)])
+
+
+def strict(text):
+    """Parsed as JSON itself says it is: NaN and Infinity are not accepted."""
+    def refuse(constant):
+        raise ValueError(constant)
+    return json.loads(text, parse_constant=refuse)
+
+
+def timestamps(value, found=None):
+    """Every value of a key called ts, latest_reply, may_answer_ticket or read_from in a document, and the left_window_ts ones."""
+    found = [] if found is None else found
+    if isinstance(value, dict):
+        for key, part in value.items():
+            if key in ('ts', 'latest_reply', 'may_answer_ticket', 'read_from'):
+                found.append(part)
+            elif key == 'left_window_ts':
+                found.extend(part)
+            else:
+                timestamps(part, found)
+    elif isinstance(value, list):
+        for item in value:
+            timestamps(item, found)
+    return found
+
+
+class TypedTimestampTests(JsonTestCase):
+    ODD = {'a dict': {'a': 1}, 'a list': [1], 'a number': 1700000100, 'NaN': float('nan'), 'an unshaped string': '1700000100'}
+
+    def run_strict(self, *argv):
+        result = self.run_main(*argv)
+        self.assertEqual(result.out.count('\n'), 1, result.out)
+        return result.code, strict(result.out)
+
+    def assert_typed(self, doc):
+        for value in timestamps(doc):
+            self.assertTrue(value is None or (isinstance(value, str) and self.tickets.TIMESTAMP(value)), value)
+
+    def test_a_timestamp_slack_sent_in_another_shape_is_null_in_a_thread(self):
+        for why, odd in self.ODD.items():
+            with self.subTest(why=why):
+                self.reset()
+                self.add(said(ASK, ANN, 'Question'), dict(said(at(1), BEN, 'Odd'), ts=odd), said(at(2), BEN, 'Last'))
+                code, doc = self.run_strict('--thread', ASK, '--json')
+                self.assertIsNone(code)
+                self.assert_typed(doc)
+                self.assertEqual([m['ts'] for m in doc['messages']], [ASK, None, at(2)])
+
+    def test_a_timestamp_slack_sent_in_another_shape_is_never_in_an_answers_document(self):
+        for why, odd in self.ODD.items():
+            with self.subTest(why=why):
+                self.reset()
+                self.add(ticket(T1), said(r(2), ANN, 'Fine'), dict(said(r(3), BEN, 'Odd'), ts=odd), said(r(4), BEN, 'Last'))
+                code, doc = self.run_strict('--answers', '--json')
+                self.assertEqual(code == 1, 'error' in doc)
+                self.assert_typed(doc)
+
+    def test_a_value_that_is_not_a_timestamp_is_null_whatever_the_field(self):
+        self.add(ticket(T1), said(r(2), ANN, 'Yes'))
+        self.messages[0]['latest_reply'] = '1700000500'
+        code, doc = self.run_strict('--list', '--json')
+        self.assertIsNone(code)
+        self.assertEqual([t['latest_reply'] for t in doc['tickets']], [None])
+
+    def test_a_document_that_json_cannot_hold_is_an_error_document_and_the_list_still_exits_zero(self):
+        for command, never_fail, code in (('answers', False, 1), ('list', True, None)):
+            with self.subTest(command=command):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    try:
+                        self.tickets.run_json(command, lambda: {}, lambda found: {'channel': CHANNEL, 'x': float('nan')}, never_fail=never_fail)
+                    except SystemExit as stop:
+                        self.assertEqual(stop.code, code)
+                    else:
+                        self.assertIsNone(code)
+                self.assertEqual(strict(out.getvalue()), {'version': 1, 'command': command, 'error': 'ValueError'})
+
+
+class StderrNoteTests(unittest.TestCase):
+    CHILD = ('import importlib.util, sys\n'
+             'sys.dont_write_bytecode = True\n'
+             f'spec = importlib.util.spec_from_file_location("tickets", {SCRIPT!r})\n'
+             'module = importlib.util.module_from_spec(spec)\n'
+             'spec.loader.exec_module(module)\n'
+             'module.stderr_note("a note")\n'
+             'module.stderr_note("another note")\n'
+             'print("the document")\n')
+
+    def test_a_stderr_that_refuses_is_given_up_for_the_rest_of_the_run(self):
+        with mock.patch.object(sys, 'stderr', Refuses()):
+            tickets.stderr_note('one')
+            self.assertIsNone(sys.stderr)
+
+    @unittest.skipUnless(os.name == 'posix', 'needs a pipe nobody reads')
+    def test_a_stderr_that_is_a_broken_pipe_leaves_the_exit_status_alone(self):
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            done = subprocess.run([sys.executable, '-I', '-c', self.CHILD], stdout=subprocess.PIPE, stderr=write, timeout=60)
+        finally:
+            os.close(write)
+        self.assertEqual((done.returncode, done.stdout), (0, b'the document\n'))
 
 
 class GateTests(JsonTestCase):
@@ -483,7 +646,7 @@ class TalkJsonTests(JsonTestCase):
         self.assertEqual([(m['side'], m['through_app'], m['this_app']) for m in [first['first']] + first['replies']],
                          [('outside', False, False), ('outside', True, False), ('this app', False, True), ('an app', False, False)])
         self.assertEqual((first['last_word'], second['first']['side'], second['last_word']), ('unknown', 'outside', 'outside'))
-        self.assertEqual([first['replies'][-1][key] for key in ('user_id', 'bot_id', 'name')], [None, OTHER_APP, 'someone'])
+        self.assertEqual([first['replies'][-1][key] for key in ('user_id', 'bot_id', 'name')], [None, OTHER_APP, None])
 
     def test_a_thread_has_its_address_when_slack_gave_the_workspace(self):
         self.slack.respond('auth.test', dict(OWN, url=WORKSPACE))
@@ -577,7 +740,7 @@ class TalkJsonTests(JsonTestCase):
         # A message is its text, its name and its listed file names, each cut and with 3 more characters for the dots,
         # at 12 bytes a character, plus 600 for its other fields. 10 threads of a first message and 3 replies, plus 400 a
         # thread and 1000 for the document.
-        message = 12 * (cap.TALK_LENGTH + 3) + 12 * (cap.FIELD_LENGTH + 3) + cap.FILES_LISTED * 12 * (cap.FIELD_LENGTH + 3) + 600
+        message = 12 * (cap.TALK_LENGTH + 3) + 12 * (cap.FIELD_LENGTH + 3) + cap.FILES_LISTED * 12 * (cap.FILE_LENGTH + 3) + 600
         ceiling = cap.TALK_THREADS * (1 + cap.TALK_REPLIES) * message + cap.TALK_THREADS * 400 + 1000
         self.assertLessEqual(len(out), ceiling)
         self.assertGreater(len(out), ceiling // 2)
@@ -605,6 +768,11 @@ class ThreadJsonTests(JsonTestCase):
             self.assertIn('\n'.join('    ' + line for line in message['text'].split('\n')), prose)
             self.assertIn(f' | {message["side"]}: {message["name"]}', prose)
         self.assertEqual(doc['reply_count'], int(re.search(r', (\d+) repl', prose).group(1)))
+
+    def test_a_name_that_is_not_known_is_null(self):
+        self.add(said(ASK, EVE, 'Who am I?'), said(at(1), EVE, 'Still me'))
+        self.assertIn('| unknown: someone', self.run_main('--thread', ASK).out)
+        self.assertEqual([m['name'] for m in self.thread_doc()['messages']], [None, None])
 
     def test_a_ticket_thread_says_so_and_has_its_address(self):
         self.slack.respond('auth.test', dict(OWN, url=WORKSPACE))

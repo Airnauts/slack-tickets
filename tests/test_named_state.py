@@ -8,7 +8,7 @@ import shutil
 import unittest
 
 from helpers import CHANNEL, FakeChannel
-from test_conversation import ASK, QUIET, ConversationTestCase, at, shown_before
+from test_conversation import ASK, EVE, QUIET, ConversationTestCase, at, shown_before
 from test_list_answers import ANN, BEN, BOT, CLOSED_BY_US, T1, T2, T3, US, SlackTestCase, lines_of, said, ticket, top
 from test_state import EMPTY, StateTestCase, commit, git, make_repo, needs_git, needs_links, needs_permissions
 
@@ -219,6 +219,48 @@ class NamedTalkTests(ConversationTestCase):
         self.assertEqual(lines_of(self.run_main('--talk').out)[0], 'No new conversation.')
         self.assertEqual(self.slack.methods(), ['conversations.history', 'auth.test'])
         self.assertEqual(sorted(os.listdir('.slack-tickets')), ['.gitignore', 'state-watcher.json'])
+
+
+class NamedNamesTests(ConversationTestCase):
+    """--thread and --reply take remembered names from the caller's own state, as the other commands do."""
+
+    def setUp(self):
+        super().setUp()
+        self.add(said(ASK, ANN, f'Is <@{EVE}> in this?'), said(at(1), BEN, 'XLSX.'))
+        self.note = self.write('note.txt', '*Reply* (Jo Tester): XLSX only.')
+        self.write_json(NAMED, {'names': {EVE: 'Eve Named'}})
+        self.write_json(STATE, {'names': {EVE: 'Eve Shared'}})
+        os.environ['SLACK_TICKETS_STATE'] = 'w'
+
+    def test_a_thread_resolves_a_mention_from_the_named_state(self):
+        for argv in (('--thread', ASK), ('--thread', ASK, '--json')):
+            with self.subTest(argv=argv):
+                self.assertIn('Is @Eve Named in this?', self.run_main(*argv).out)
+
+    def test_a_dry_run_of_a_reply_resolves_a_mention_from_the_named_state(self):
+        self.assertIn('Is @Eve Named in this?', self.run_main('--reply', ASK, self.note).out)
+
+    def test_the_shared_state_is_neither_read_nor_created_by_them(self):
+        os.remove(STATE)
+        self.assertIn('Is @Eve Named in this?', self.run_main('--thread', ASK).out)
+        self.run_main('--reply', ASK, self.note)
+        self.assertFalse(os.path.exists(STATE))
+        self.assertEqual(self.read_json(NAMED), {'names': {EVE: 'Eve Named'}})
+
+    def test_without_a_name_the_shared_state_is_still_the_one_read(self):
+        del os.environ['SLACK_TICKETS_STATE']
+        self.assertIn('Is @Eve Shared in this?', self.run_main('--thread', ASK).out)
+
+    def test_a_malformed_variable_is_refused_before_any_call(self):
+        os.environ['SLACK_TICKETS_STATE'] = 'A'
+        for argv in (('--thread', ASK), ('--reply', ASK, self.note), ('--reply', ASK, self.note, '--post')):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual((result.code, result.out), (BAD_NAME, ''))
+                self.assertEqual(self.slack.calls, [])
+        result = self.run_main('--thread', ASK, '--json')
+        self.assertEqual((result.code, json.loads(result.out)['error']), (1, BAD_NAME))
+        self.assertEqual(self.slack.calls, [])
 
 
 class NamedJsonTests(ConversationTestCase):

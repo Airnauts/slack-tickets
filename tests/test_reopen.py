@@ -1,9 +1,11 @@
 """--reopen: takes this token's check mark off a ticket, and moves every state's read bound back to the ticket when it
 ends open. A token can remove only its own reaction, so its author's check mark stays."""
+import contextlib
 import os
 import unittest
+from unittest import mock
 
-from helpers import ARABIC_INDIC_TS, CHANNEL, FakeChannel
+from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, FakeChannel
 from test_list_answers import ANN, BOT, CLOSED_BY_US, STRANGERS, T1, T2, T3, US, SlackTestCase, said, ticket, top
 
 STATE = '.slack-tickets/state.json'
@@ -107,6 +109,19 @@ class ReopenTests(SlackTestCase):
         self.assertEqual(self.run_main('--reopen', T1).code, NOT_A_TICKET)
         self.assertEqual(self.slack.methods(), ['conversations.replies'])
 
+    def test_a_timestamp_of_another_channel_is_refused_as_a_message_that_is_not_a_ticket(self):
+        self.slack.respond('conversations.replies', refuse('conversations.replies: thread_not_found'))
+        self.assertEqual(self.run_main('--reopen', T1).code, NOT_A_TICKET)
+        self.assertEqual(self.slack.methods(), ['conversations.replies'])
+
+    def test_another_error_from_slack_is_still_the_exit_code(self):
+        self.slack.respond('conversations.replies', refuse('conversations.replies: not_in_channel'))
+        self.assertEqual(self.run_main('--reopen', T1).code, 'conversations.replies: not_in_channel')
+
+    def test_a_close_still_says_slacks_own_error_for_a_timestamp_of_another_channel(self):
+        self.slack.respond('conversations.replies', refuse('conversations.replies: thread_not_found'))
+        self.assertEqual(self.run_main('--close', T1).code, 'conversations.replies: thread_not_found')
+
     def test_a_reopen_needs_the_channel(self):
         del os.environ['SLACK_TICKETS_CHANNEL']
         self.assertTrue(self.run_main('--reopen', T1).code.startswith('SLACK_TICKETS_CHANNEL is not set'))
@@ -138,7 +153,7 @@ class ReopenTests(SlackTestCase):
         self.assertIn('conversations.replies', self.slack.methods())
 
 
-class ReopenBoundTests(SlackTestCase):
+class BoundFixture(SlackTestCase):
     """A channel whose messages the fake Slack changes when a check mark is taken off."""
 
     def setUp(self):
@@ -178,6 +193,8 @@ class ReopenBoundTests(SlackTestCase):
         self.fill(ticket(old, top('Old one?'), reactions=CLOSED_BY_US), ticket(self.at(2), top('Still open?')))
         return old
 
+
+class ReopenBoundTests(BoundFixture):
     def test_a_reopened_ticket_older_than_the_bound_is_listed_at_once(self):
         old = self.old_ticket()
         self.remember_bound(self.at(2))
@@ -276,6 +293,104 @@ class ReopenBoundTests(SlackTestCase):
             self.assertEqual(self.bound(f'.slack-tickets/state-{name}.json'), {CHANNEL: old})
         for name in names[50:]:
             self.assertEqual(self.bound(f'.slack-tickets/state-{name}.json'), {CHANNEL: self.at(2)})
+
+    def test_a_reopen_changes_one_value_of_a_state_and_no_other(self):
+        old = self.old_ticket()
+        planted = {'seen': {T1: '99999999999.000100', T2: T3}, 'names': {'U1': 'Ann'}, 'unknown': [1, 2],
+                   'oldest_open': {CHANNEL: self.at(2), OTHER_CHANNEL: 'abc'}}
+        for path in (STATE, NAMED):
+            self.write_json(path, planted)
+        self.run_main('--reopen', old)
+        for path in (STATE, NAMED):
+            self.assertEqual(self.read_json(path), dict(planted, oldest_open={CHANNEL: old, OTHER_CHANNEL: 'abc'}))
+
+    def test_the_bound_of_another_channel_stays_as_it_was_when_this_ones_moves(self):
+        old = self.old_ticket()
+        self.write_json(STATE, {'seen': {}, 'names': {}, 'oldest_open': {CHANNEL: self.at(2), OTHER_CHANNEL: self.at(5)}})
+        self.run_main('--reopen', old)
+        self.assertEqual(self.bound(), {CHANNEL: old, OTHER_CHANNEL: self.at(5)})
+
+    @contextlib.contextmanager
+    def another_command_saves(self, path, content):
+        """Another command saves content in the file at path when the first write's last check, the ignore check, runs."""
+        real, done = self.tickets.git_exit, []
+
+        def git_exit(folder, *args):
+            found = real(folder, *args)
+            if 'check-ignore' in args and not done:
+                done.append(True)
+                self.write(path, content) if isinstance(content, str) else self.write_json(path, content)
+            return found
+        with mock.patch.object(self.tickets, 'git_exit', git_exit):
+            yield
+
+    def test_what_a_check_saved_while_a_reopen_ran_is_kept(self):
+        old = self.old_ticket()
+        for path in (STATE, NAMED):
+            with self.subTest(path=path):
+                self.fill(ticket(old, top('Old one?'), reactions=CLOSED_BY_US), ticket(self.at(2), top('Still open?')))
+                self.remember_bound(self.at(2), path)
+                saved = {'seen': {T1: T2}, 'names': {'U1': 'Ann'}, 'hinted': {T1: T3}, 'waiting': {T2: T3},
+                         'oldest_open': {CHANNEL: self.at(2)}}
+                with self.another_command_saves(path, saved):
+                    self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+                self.assertEqual(self.read_json(path), dict(saved, oldest_open={CHANNEL: old}))
+
+    def test_a_bound_another_command_moved_further_back_meanwhile_is_not_raised(self):
+        old = self.old_ticket()
+        self.remember_bound(self.at(2))
+        with self.another_command_saves(STATE, {'seen': {}, 'names': {}, 'oldest_open': {CHANNEL: self.at(30)}}):
+            self.run_main('--reopen', old)
+        self.assertEqual(self.bound(), {CHANNEL: self.at(30)})
+
+    def test_a_state_that_cannot_be_read_at_the_write_is_named_and_left_alone(self):
+        old = self.old_ticket()
+        self.remember_bound(self.at(2))
+        with self.another_command_saves(STATE, '{not json'):
+            result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\nThe read bound could not be moved back for: shared. '
+                                     'There the ticket may stay off the list until tickets.py --answers --all runs.\n')
+        with open(STATE, encoding='utf-8') as source:
+            self.assertEqual(source.read(), '{not json')
+
+
+class CheckAndReopenTests(BoundFixture):
+    """A reading command that began before --reopen and saves after it must not undo what --reopen did."""
+
+    def during(self, name, old, *argv):
+        """Runs argv; a reopen of old runs after the function called name has built its answer and before it saves."""
+        real = getattr(self.tickets, name)
+
+        def then_a_reopen(found):
+            made = real(found)
+            self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+            return made
+        with mock.patch.object(self.tickets, name, then_a_reopen):
+            result = self.run_main(*argv)
+        self.assertIsNone(result.code)
+
+    def test_a_check_keeps_the_bound_a_reopen_moved_back_meanwhile(self):
+        for name, argv in (('answers_prose', ('--answers',)), ('answers_json', ('--answers', '--json')),
+                           ('answers_prose', ('--answers', '--peek')), ('answers_prose', ('--answers', '--all')),
+                           ('talk_prose', ('--talk',)), ('talk_json', ('--talk', '--json')), ('talk_prose', ('--talk', '--peek'))):
+            for state, path in (((), STATE), (('--state=w',), NAMED)):
+                with self.subTest(argv=argv + state):
+                    old = self.old_ticket()
+                    self.remember_bound(self.at(2), path)
+                    self.during(name, old, *argv, *state)
+                    self.assertEqual(self.bound(path), {CHANNEL: old})
+
+    def test_the_ticket_is_listed_again_after_such_a_check(self):
+        old = self.old_ticket()
+        self.remember_bound(self.at(2))
+        self.during('answers_prose', old, '--answers')
+        self.assertIn('Old one?', self.run_main('--list').out)
+
+    def test_a_check_that_ran_after_a_reopen_moves_the_bound_on_as_before(self):
+        old = self.old_ticket()
+        self.remember_bound(old)
+        self.assertIsNone(self.run_main('--answers').code)
+        self.assertEqual(self.bound(), {CHANNEL: self.at(2)})
 
 
 if __name__ == '__main__':

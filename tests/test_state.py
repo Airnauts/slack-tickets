@@ -57,11 +57,11 @@ class StateTestCase(TicketsTestCase):
         with open(os.path.join('.slack-tickets', 'state.json'), 'w', encoding='utf-8') as out:
             out.write(text)
 
-    def remember_quietly(self, state):
+    def remember_quietly(self, state, name=''):
         """remember() with what it prints returned."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.tickets.remember(state)
+            self.tickets.remember(state, name)
         return out.getvalue()
 
 
@@ -342,6 +342,31 @@ class TrackedStateTests(StateTestCase):
         self.assertIn('git tracks it', out)
         self.assertEqual(self.read(repo), self.PLANTED)
         self.assertEqual(self.read(tree), self.FRESH)
+
+    def committed_in_other_case(self, committed, read_as, name):
+        """A repository whose branch carries .slack-tickets/<committed>, which a case-blind file system opens as read_as."""
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(os.path.join(repo, '.slack-tickets'))
+        make_repo(repo)
+        planted = os.path.join(repo, '.slack-tickets', committed)
+        with open(planted, 'w', encoding='utf-8') as out:
+            json.dump(self.PLANTED, out)
+        if not os.path.exists(os.path.join(repo, '.slack-tickets', read_as)):
+            self.skipTest('this file system tells letter cases apart')
+        git('add', '-f', os.path.join('.slack-tickets', committed), cwd=repo)
+        commit('plant', repo)
+        os.chdir(repo)
+        self.assertEqual(self.tickets.recall(name), EMPTY)
+        out = self.remember_quietly(self.FRESH, name)
+        self.assertIn('git tracks it', out)
+        with open(planted, encoding='utf-8') as source:
+            self.assertEqual(json.load(source), self.PLANTED)
+
+    def test_a_committed_state_file_in_other_letter_case_is_not_read_or_changed(self):
+        self.committed_in_other_case('STATE.json', 'state.json', '')
+
+    def test_a_committed_named_file_in_other_letter_case_is_not_read_or_changed(self):
+        self.committed_in_other_case('State-w.json', 'state-w.json', 'w')
 
     def test_an_ignore_file_that_does_not_ignore_the_state_gets_no_state_written(self):
         repo = os.path.join(self.tmp, 'repo')
