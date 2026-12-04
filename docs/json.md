@@ -17,7 +17,8 @@ The examples below are shown wrapped. The real output is one line.
 - The document is ASCII: other characters are written as `\uXXXX`.
 - Times are Slack's own timestamps, like `"1700000000.000100"`. There are no local times. A time that Slack sent in
   any other shape is `null`.
-- `this_app` says whether this app's token posted a message. It is `null` when Slack did not say whose token it is.
+- `this_app` says whether this app's token posted a message. It is `null` whenever Slack did not say which user or app
+  the token is.
 - `permalink` is the message's address in Slack. It is `null` when Slack gave no usable workspace address.
 - `--answers` and `--talk` remember what they showed, as the plain forms do. `--peek` marks nothing as shown and
   records no bound. `--all` does not mark replies or threads as shown; `--answers --all` still records where the oldest

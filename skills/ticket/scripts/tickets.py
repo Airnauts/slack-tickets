@@ -22,6 +22,7 @@
   tickets.py ... --channel=<id>    with any command: the channel for this run, when the project has none set
   tickets.py ... --json            with --list, --answers, --talk or --thread: one JSON document, the form for tools
   tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
+  tickets.py ...                   at most one of --reply, --close and --reopen in a call
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
   SLACK_TICKETS_CHANNEL   the channel's id, for example C0123456789

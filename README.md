@@ -116,16 +116,16 @@ that is not seen, even when someone replies in it.
 ## Watching the channel
 
 Ask Claude to check the tickets channel, or call the skill with `check`: `/slack-tickets:ticket check`. It runs
-`tickets.py --answers` and `tickets.py --talk` and reports new replies on tickets, then the threads whose last word
-came from outside the app's workspace or from someone Slack did not place, each with a proposed reply built from what
-the project shows, or with what Claude needs from you. A check with nothing new says so in one line. It never posts,
-replies or closes anything: each reply needs your go after you have seen its text. A go is yours, typed after you saw
-the text, for one reply at a time: Claude declines a standing "answer these as they come in". In Claude Code the dry
-run and the post each ask you too, unless your own settings already allow them. A reply posts as soon as you approve
-it, with no draft to send by hand, so if your settings allow every `python3` command, nothing else asks before a post.
-To keep an ask, add `Bash(python3 *tickets.py* --post*)` under `permissions.ask` in your own settings; an ask rule wins
-over a broader allow rule. The rule catches the usual spelling of a post only, so treat it as a second look, not a lock,
-and add one for `--close` too. A check marks what it reports as shown; if nobody read that report,
+`tickets.py --answers` and `tickets.py --talk` and reports new replies on tickets, then the threads whose last word came
+from outside the app's workspace or from someone Slack did not place, each with a proposed reply built from what the
+project shows, or with what Claude needs from you. A check with nothing new says so in one line. It never posts, replies
+or closes anything: each reply needs your go after you have seen its text. A go is yours, typed after you saw the text,
+for one reply at a time: Claude declines a standing "answer these as they come in". In Claude Code the dry run and the
+post each ask you too, unless your own settings already allow them. A reply posts as soon as you approve it, with no
+draft to send by hand, so if your settings allow every `python3` command, nothing else asks before a post. To keep an
+ask, add `Bash(python3 *tickets.py* --post*)` under `permissions.ask` in your own settings; an ask rule wins over a
+broader allow rule. The rule catches the usual spelling of a post only, so treat it as a second look, not a lock, and
+add rules for `--close` and `--reopen` too. A check marks what it reports as shown; if nobody read that report,
 `tickets.py --answers --all` and `tickets.py --talk --all` show it again.
 
 To repeat it in Claude Code, for example every 30 minutes: `/loop 30m /slack-tickets:ticket check`. The loop runs only
@@ -186,12 +186,12 @@ the rest. `--list` asks Slack for nothing extra, so there `this_app`, the poster
 normally `null`: take them from `--answers --json`. The fields are in [`docs/json.md`](docs/json.md).
 
 What `--answers` and `--talk` have shown is shared by every session of the project, so one session's check hides news
-from another. A tool that watches the channel keeps its own: set `SLACK_TICKETS_STATE=<name>` where the watching
-session or program starts, or add `--state=<name>` to one command. Do not set it in the project's settings, which every
-session reads. The name is up to 32 lowercase letters, digits and hyphens. That state is
-`.slack-tickets/state-<name>.json`, beside the shared file and kept by the same rules, and it is read and written on
-its own. A new state starts with a read of the whole channel, and its first `--answers` shows every reply that is
-there. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`, and the plain `--list` then
+from another. A tool that watches the channel keeps its own: set `SLACK_TICKETS_STATE=<name>` where the watching session
+or program starts, or add `--state=<name>` to one command. Do not set it in the project's settings, which every session
+reads. The name is up to 32 lowercase letters, digits and hyphens. That state is `.slack-tickets/state-<name>.json`,
+beside the shared file and kept by the same rules, and it is read and written on its own, except that `--reopen` moves
+its read bound back. A new state starts with a read of the whole channel, and its first `--answers` shows every reply
+that is there. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`, and the plain `--list` then
 starts its first line with `Channel <id>, state watcher:`.
 
 A watcher started with `SLACK_TICKETS_STATE=watcher` checks every 30 minutes with:
