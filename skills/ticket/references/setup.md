@@ -75,8 +75,8 @@ channel.
 ## 6. Check
 
 Run `tickets.py --check --channel=<id>`, then `tickets.py --list --channel=<id>`. Both work in the same session.
-The first ends with "(a bot)". The second starts with `Channel <id>:`. Then the tickets work, and the agent keeps
-`--channel=<id>` for the rest of the session.
+The first says "(a bot)" on its second line, and its third line says whether images can be attached. The second starts
+with `Channel <id>:`. Then the tickets work, and the agent keeps `--channel=<id>` for the rest of the session.
 
 ## If a check fails
 
@@ -87,6 +87,7 @@ The first ends with "(a bot)". The second starts with `Channel <id>:`. Then the 
 - `auth.test: token_revoked` or `account_inactive`: the app was removed or its token replaced. Get the current token
   (step 3) and store it (step 4).
 - `(a person)` instead of `(a bot)`: that is a user token. Take the "Bot User OAuth Token" (step 3), then step 4.
+- `Attaching images: no` or `missing_scope` from a files call: the app lacks `files:write`. See "Images (optional)".
 - `not_in_channel`: the app is not in the channel. Step 5.
 - `channel_not_found`: the id is wrong (step 1), or the channel is private and the app is not in it yet (step 5).
 - `the app needs one of the scopes`: the app was not made from this manifest. On the app's "App Manifest" page, paste
@@ -122,6 +123,26 @@ personal: check that git ignores it.
 A new session picks it up. The token can go there too, as `"SLACK_TICKETS_TOKEN": "xoxb-..."`, but the Keychain
 keeps it out of files.
 
+## Images (optional)
+
+The script can attach one PNG or JPEG image to a ticket or a reply. That needs the app's permission `files:write`,
+which an app made from an older manifest does not have. `tickets.py --check` says whether it has it, on its last line.
+Everything else works without it.
+
+Whoever owns the Slack app adds it:
+
+1. On the app's "App Manifest" page at https://api.slack.com/apps, add `- files:write` under `bot`, below the other
+   scopes, or paste the current manifest whole. Save.
+2. On "OAuth & Permissions", click "Reinstall to Workspace" and allow the new permission. A workspace that requires
+   approval for apps needs an admin again here.
+3. The "Bot User OAuth Token" usually stays the same, so nothing needs to be stored again. This is not verified, so
+   check with `tickets.py --check` in the next step: if it says `invalid_auth` or `token_revoked`, the token changed.
+   Copy the new one, store it as in step 4 of the setup steps, and pass it on through the password manager.
+4. Run `tickets.py --check`. Its last line says `Attaching images: yes.`
+
+Slack gives a separate upload address for each image, on `files.slack.com`. An agent's sandbox that allows only
+`slack.com` has to allow `files.slack.com` too; otherwise the upload stops, and nothing is posted.
+
 ## Other agents
 
 An agent other than Claude Code reads the two variables from the shell it was started from. In that shell, before
@@ -139,7 +160,8 @@ token out of your shell profile. An agent started before the variables were set 
 and run the check (step 6) in the new session.
 
 The script calls `slack.com`, so the agent's sandbox has to allow network access. Codex blocks it by default, and the
-script then says "Slack could not be reached". Where the agent can limit it, allow `slack.com` only.
+script then says "Slack could not be reached". Where the agent can limit it, allow `slack.com` only, and
+`files.slack.com` for images.
 
 In a git worktree, an agent whose sandbox may not write to the main checkout keeps its own copy in its worktree, so a
 reply repeats once per worktree at most. To share it, add the main checkout's `.slack-tickets` folder to the folders

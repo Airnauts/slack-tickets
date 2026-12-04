@@ -444,7 +444,7 @@ class SkillFileTests(unittest.TestCase):
         for number, line in enumerate(read(SKILL, STEPS[1]).splitlines(), 1):
             self.assertLessEqual(len(line), 120, f'references/setup.md line {number}')
 
-    def test_the_manifest_asks_for_exactly_the_five_permissions(self):
+    def test_the_manifest_asks_for_exactly_the_six_permissions(self):
         scopes = set()
         in_bot = False
         for line in read(SKILL, MANIFEST[1]).splitlines():
@@ -454,7 +454,42 @@ class SkillFileTests(unittest.TestCase):
                 scopes.add(line[len('      - '):].strip())
             elif in_bot:
                 break
-        self.assertEqual(scopes, {'chat:write', 'groups:history', 'channels:history', 'users:read', 'reactions:write'})
+        self.assertEqual(scopes, {'chat:write', 'groups:history', 'channels:history', 'users:read', 'reactions:write', 'files:write'})
+
+    def test_the_manifest_says_what_files_write_is_for(self):
+        comment = ' '.join(line.lstrip('# ') for line in read(SKILL, MANIFEST[1]).splitlines() if line.startswith('#'))
+        self.assertIn("files:write uploads one image a person chose into a ticket's or a reply's thread; "
+                      'tickets.py --check says if it is there.', comment)
+
+    def test_the_setup_steps_say_how_an_existing_app_gets_the_images_permission(self):
+        text = read(SKILL, STEPS[1])
+        self.assertEqual(text.count('\n## Images (optional)\n'), 1)
+        flat = ' '.join(text.split('\n## Images (optional)\n', 1)[1].split('\n## ', 1)[0].split())
+        for phrase in ("the app's permission `files:write`, which an app made from an older manifest does not have",
+                       'Everything else works without it.',
+                       'On the app\'s "App Manifest" page at https://api.slack.com/apps, add `- files:write` under `bot`',
+                       'click "Reinstall to Workspace"', 'A workspace that requires approval for apps needs an admin again here.',
+                       'usually stays the same, so nothing needs to be stored again. This is not verified, so check with '
+                       '`tickets.py --check` in the next step: if it says `invalid_auth` or `token_revoked`, the token changed.',
+                       'Its last line says `Attaching images: yes.`',
+                       "An agent's sandbox that allows only `slack.com` has to allow `files.slack.com` too"):
+            self.assertIn(phrase, flat)
+
+    def test_the_other_steps_name_the_images_line_and_host(self):
+        text = read(SKILL, STEPS[1])
+        flat = ' '.join(text.split())
+        self.assertIn('The first says "(a bot)" on its second line, and its third line says whether images can be attached.', flat)
+        self.assertIn('`Attaching images: no` or `missing_scope` from a files call: the app lacks `files:write`. See "Images (optional)".', flat)
+        self.assertIn('allow `slack.com` only, and `files.slack.com` for images.', flat)
+
+    def test_the_checks_the_setup_steps_name_are_printed_by_the_script(self):
+        source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
+        flat = ' '.join(read(SKILL, STEPS[1]).split())
+        for line in ('Attaching images: yes.', 'Attaching images: no, the app lacks files:write. tickets.py --setup says how to add it.'):
+            self.assertIn(line, source)
+        self.assertIn('`Attaching images: yes.`', flat)
+        self.assertIn('`Attaching images: no`', flat)
+        self.assertIn("'Attaching images: not known, ", source)
 
 
 class PreApprovedCommandTests(ConversationTestCase):

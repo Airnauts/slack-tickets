@@ -1268,9 +1268,47 @@ class MainTests(SlackTestCase):
     def test_check_says_the_channel_and_whose_token_without_printing_it(self):
         self.slack.respond('auth.test', {'ok': True, 'user': 'tickets', 'team': 'Acme', 'bot_id': 'B0000000001'})
         result = self.run_main('--check')
-        self.assertEqual(result.out, f'Channel {CHANNEL}.\nPosting as tickets in Acme (a bot)\n')
+        self.assertEqual(result.out, f'Channel {CHANNEL}.\nPosting as tickets in Acme (a bot)\n'
+                                     'Attaching images: not known, Slack did not say which scopes the app has.\n')
         self.assertNotIn('xoxb-test', result.out)
         self.assertEqual(self.slack.calls[0].tok, 'xoxb-test')
+
+    def check_with_scopes(self, scopes):
+        self.slack.respond('auth.test', {'ok': True, 'user': 'tickets', 'team': 'Acme', 'bot_id': 'B0000000001'})
+        if scopes is not None:
+            self.slack.headers['auth.test'] = {'x-oauth-scopes': scopes}
+        result = self.run_main('--check')
+        self.assertIsNone(result.code)
+        self.assertEqual(self.slack.methods(), ['auth.test'])
+        return result.out.splitlines()
+
+    def test_check_says_images_can_be_attached_when_files_write_is_among_the_scopes(self):
+        for scopes in ('chat:write,files:write', 'chat:write, files:write, users:read', 'files:write'):
+            with self.subTest(scopes=scopes):
+                self.slack.calls.clear()
+                lines = self.check_with_scopes(scopes)
+                self.assertEqual(lines[2:], ['Attaching images: yes.'])
+
+    def test_check_says_images_cannot_be_attached_when_files_write_is_not_among_the_scopes(self):
+        for scopes in ('chat:write', 'chat:write,files:read', 'files:writes', 'xfiles:write', 'files:write:x', 'FILES:WRITE', ''):
+            with self.subTest(scopes=scopes):
+                self.slack.calls.clear()
+                lines = self.check_with_scopes(scopes)
+                self.assertEqual(lines[2:], ['Attaching images: no, the app lacks files:write. tickets.py --setup says how to add it.'])
+
+    def test_check_says_it_does_not_know_when_slack_names_no_scopes(self):
+        self.assertEqual(self.check_with_scopes(None)[2:], ['Attaching images: not known, Slack did not say which scopes the app has.'])
+        for header in (['chat:write'], 5):
+            with self.subTest(header=header):
+                self.slack.calls.clear()
+                self.assertEqual(self.check_with_scopes(header)[2:],
+                                 ['Attaching images: not known, Slack did not say which scopes the app has.'])
+
+    def test_check_never_prints_the_scopes_header(self):
+        out = '\n'.join(self.check_with_scopes('chat:write,SECRET-WORD\nforged line,files:write'))
+        self.assertNotIn('SECRET-WORD', out)
+        self.assertNotIn('forged line', out)
+        self.assertEqual(len(out.splitlines()), 3)
 
     def test_no_arguments_print_the_usage(self):
         result = self.run_main()

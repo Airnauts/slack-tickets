@@ -17,7 +17,7 @@
   tickets.py --reply <ts> note.txt --attach=<image> --post --code=<code>   posts it, when the code is the dry run's
   tickets.py --close <ts>          marks a ticket closed with a check mark (the top-level message's timestamp)
   tickets.py --reopen <ts>         takes this app's check mark off a ticket, so it is open again
-  tickets.py --check               says which channel and whose token (never prints the token)
+  tickets.py --check               says which channel and whose token (never prints the token), and whether images can be attached
   tickets.py --setup               prints the setup steps and the Slack app manifest (needs nothing, calls nobody)
   tickets.py --sources-template    prints the template for the register of client documents
   tickets.py --sources             prints the register of client documents, if there is one
@@ -2077,6 +2077,16 @@ def show_thread(ts, json_form=False):
     thread_prose(thread_data(ts))
 
 
+def images_line(scopes):
+    """The --check line on images, from the scopes Slack names in a response's x-oauth-scopes header. Only whether
+    files:write is one of them is said: the header is Slack's text and is never printed."""
+    if not isinstance(scopes, str):
+        return 'Attaching images: not known, Slack did not say which scopes the app has.'
+    if 'files:write' in {scope.strip() for scope in scopes.split(',')}:
+        return 'Attaching images: yes.'
+    return 'Attaching images: no, the app lacks files:write. tickets.py --setup says how to add it.'
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     flags = {a for a in sys.argv[1:] if a.startswith('--')}
@@ -2102,8 +2112,10 @@ def main():
         sources()
     elif '--check' in flags:
         print(f'Channel {channel_id()}.')
-        who = call('auth.test', token())
+        found = {}
+        who = call('auth.test', token(), headers=found)
         print(f'Posting as {who.get("user")} in {who.get("team")}' + (' (a bot)' if who.get('bot_id') else ' (a person)'))
+        print(images_line(found.get('x-oauth-scopes')))
     elif '--list' in flags:
         listing('--json' in flags)
     elif '--answers' in flags:
