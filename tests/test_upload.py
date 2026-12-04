@@ -1,10 +1,12 @@
-"""Attaching an image, the part that sends it: the upload flow of --reply, with a fake Slack and a fake upload address. Nothing
-here reaches the network: the fake records what would have gone where, with which headers, and every way into the network
-raises. A refusal before the text goes out makes no upload and posts nothing."""
+"""Attaching an image, the part that sends it: the upload flow of --reply and of a batch, with a fake Slack and a fake upload
+address. Nothing here reaches the network: the fake records what would have gone where, with which headers, and every way
+into the network raises. A refusal before the text goes out makes no upload and posts nothing."""
 import contextlib
 import http.client
 import io
+import itertools
 import json
+import os
 import types
 import unittest
 import urllib.error
@@ -13,9 +15,10 @@ import urllib.request
 import urllib.response
 from unittest import mock
 
-from helpers import (CHANNEL, FILE_ID, REAL_CALL, REAL_OPEN_UPLOAD, REAL_OPENER_OPEN, UPLOAD_URL, Sent, TicketsTestCase)
+from helpers import (CHANNEL, FILE_ID, OTHER_CHANNEL, REAL_CALL, REAL_OPEN_UPLOAD, REAL_OPENER_OPEN, UPLOAD_URL, Sent,
+                     TicketsTestCase)
 from test_attach import AttachTestCase, ImageBytes, chunk
-from test_list_answers import LABEL_REFUSAL, T1, US, lines_of, said
+from test_list_answers import LABEL_REFUSAL, T1, US, lines_of, said, top
 
 LINK = 'https://acme.slack.com/archives/C0000000000/p1700000000000100'
 POSTED = '1700000900.000100'
@@ -57,6 +60,18 @@ def raising(error):
     def raised(**payload):
         raise error
     return raised
+
+
+def fails_once(failure):
+    """A share that raises failure the first time and takes the file after."""
+    seen = []
+
+    def answer(files, **payload):
+        seen.append(files)
+        if len(seen) == 1:
+            raise failure
+        return {'ok': True, 'files': [{'id': f['id']} for f in json.loads(files)]}
+    return answer
 
 
 class ReplyUploadTests(AttachTestCase):
@@ -303,6 +318,341 @@ class ReplyUploadTests(AttachTestCase):
         self.assertNotIn(TOKEN, shown)
         self.assertNotIn('TOPSECRET', shown)
         self.assertNotIn(UPLOAD_URL, shown)
+
+
+def link(number):
+    """The permalink the fake gives the top-level message of the number-th ticket posted when each ticket takes two texts."""
+    return f'https://example.com/{OTHER_CHANNEL}/p{1700000000 + 2 * number - 1}.000100'
+
+
+def not_attached(count):
+    return f'Not attached: {count} image{"" if count == 1 else "s"}. The texts are posted; each line above says why and where to drag the file by hand.'
+
+
+def refused_line(name, where, shown=BLOCKED):
+    return f'{name}: the image was not attached ({shown}). The text is posted. Drag the file into the thread by hand: {where}'
+
+
+def unknown_line(name, where):
+    return (f'{name}: it is not known whether the image is in the thread: Slack did not confirm it. Look at {where}, '
+            'and drag the file in by hand if it is missing. This batch never shares it again.')
+
+
+def stopped_line(name, why):
+    return (f'Not attached: {name}: it is not known whether the image reached the thread ({why}). Run the batch again: it posts only '
+            'what is missing, never this image again, and says where to look.')
+
+
+UNREACHABLE = 'files.completeUploadExternal: Slack could not be reached (URLError)'
+
+
+class BatchUploadTests(AttachTestCase):
+    def setUp(self):
+        super().setUp()
+        counter = itertools.count(1)
+        self.uploaded_before_text = []
+
+        def text(**payload):
+            self.uploaded_before_text.append(len(self.upload.sent))
+            return {'ok': True, 'ts': f'{1700000000 + next(counter)}.000100', 'channel': OTHER_CHANNEL}
+        self.slack.respond('chat.postMessage', text)
+        self.slack.respond('chat.getPermalink', lambda channel, message_ts, **payload: {
+            'ok': True, 'permalink': f'https://example.com/{channel}/p{message_ts}'})
+        self.slack.uploads()
+        self.image = self.save('shot.png', ImageBytes.png(extra=[chunk(b'tEXt', b'Comment\x00TOPSECRET')])[0])
+        self.result = os.path.join(self.tmp, 'batch.result.json')
+
+    def make(self, with_images=('a',), ids=('a',), name='batch.json', **extra):
+        entries = [dict({'id': i, 'top': top(f'Question {i}?'), 'details': f'*Details*\nAbout {i}.'},
+                        **({'attach': self.image} if i in with_images else {}), **extra) for i in ids]
+        return self.write_json(name, {'tickets': entries})
+
+    def code(self, batch):
+        return self.code_of(self.run_main(batch).out)
+
+    def post(self, batch):
+        """The dry run's code, then --post with it; the record of calls starts afresh."""
+        code = self.code(batch)
+        self.slack.calls.clear()
+        self.upload.sent.clear()
+        self.uploaded_before_text.clear()
+        return self.run_main(batch, '--post', f'--code={code}')
+
+    def recorded(self):
+        return self.read_json('batch.result.json')
+
+    def assert_clean(self, result):
+        """No token in anything the run printed, sent to the upload address or kept; no upload address printed or kept."""
+        kept = ''
+        if os.path.exists(self.result):
+            with open(self.result, encoding='utf-8') as source:
+                kept = source.read()
+        shown = str(result.code) + result.out + kept
+        self.assertNotIn(TOKEN, shown + repr(self.upload.sent))
+        self.assertNotIn(UPLOAD_URL, shown)
+        self.assertNotIn('TOPSECRET', shown)
+
+    def test_a_ticket_with_an_image_calls_in_order(self):
+        batch = self.make()
+        result = self.post(batch)
+        self.assertIsNone(result.code)
+        self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal', 'chat.postMessage', 'chat.postMessage',
+                                                'files.completeUploadExternal', 'chat.getPermalink'])
+        self.assertEqual([c.form for c in self.slack.calls], [True, False, False, True, False])
+        stripped = self.tickets.load_image(self.image)['data']
+        self.assertEqual(self.slack.made('files.getUploadURLExternal'), [{'filename': 'image-1.png', 'length': len(stripped)}])
+        self.assertEqual(self.upload.sent, [Sent(UPLOAD_URL, 'POST', {'content-type': 'application/octet-stream'}, stripped)])
+        self.assertEqual(self.uploaded_before_text, [1, 1])
+        texts = self.slack.made('chat.postMessage')
+        self.assertEqual((texts[0]['text'], texts[1]['thread_ts'], texts[1]['text']),
+                         (top('Question a?'), '1700000001.000100', '*Details*\nAbout a.'))
+        self.assertEqual(self.slack.made('files.completeUploadExternal'), [
+            {'files': '[{"id": "F0000000001", "title": "image-1.png"}]', 'channel_id': OTHER_CHANNEL, 'thread_ts': '1700000001.000100'}])
+        self.assertEqual(self.recorded(), {'a': {'ts': '1700000001.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000002.000100',
+                                                 'file_id': FILE_ID, 'file_share': 'done', 'link': link(1)}})
+        self.assertEqual(lines_of(result.out), [f'a: {link(1)}', f'Posted 1 ticket. Results: {self.result}'])
+        self.assertEqual(self.sleeps.call_count, 3)
+        self.assert_clean(result)
+
+    def test_every_image_goes_up_before_any_text_and_each_is_shared_after_its_own_details(self):
+        self.slack.respond('files.getUploadURLExternal', {'ok': True, 'upload_url': UPLOAD_URL, 'file_id': 'F0000000001'},
+                           {'ok': True, 'upload_url': UPLOAD_URL, 'file_id': 'F0000000002'})
+        result = self.post(self.make(('a', 'b'), ('a', 'b')))
+        self.assertIsNone(result.code)
+        self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal'] * 2
+                         + ['chat.postMessage', 'chat.postMessage', 'files.completeUploadExternal', 'chat.getPermalink'] * 2)
+        self.assertEqual(len(self.upload.sent), 2)
+        self.assertEqual(self.uploaded_before_text, [2, 2, 2, 2])
+        self.assertEqual([(json.loads(p['files'])[0]['id'], p['thread_ts']) for p in self.slack.made('files.completeUploadExternal')],
+                         [('F0000000001', '1700000001.000100'), ('F0000000002', '1700000003.000100')])
+        self.assertEqual([self.recorded()[i]['file_share'] for i in 'ab'], ['done', 'done'])
+        self.assertEqual(lines_of(result.out)[:2], [f'a: {link(1)}', f'b: {link(2)}'])
+
+    def test_a_ticket_without_an_image_makes_no_files_call(self):
+        result = self.post(self.make(('b',), ('a', 'b')))
+        self.assertIsNone(result.code)
+        self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal', 'chat.postMessage', 'chat.postMessage', 'chat.getPermalink',
+                                                'chat.postMessage', 'chat.postMessage', 'files.completeUploadExternal', 'chat.getPermalink'])
+        self.assertEqual(sorted(self.recorded()['a']), ['channel', 'details_ts', 'link', 'ts'])
+        self.assertEqual(self.recorded()['b']['file_share'], 'done')
+
+    def test_a_refused_upload_stops_before_any_text_even_when_it_is_a_later_image(self):
+        self.slack.respond('files.getUploadURLExternal', {'ok': True, 'upload_url': UPLOAD_URL, 'file_id': 'F0000000001'},
+                           raising(self.tickets.Refused('files.getUploadURLExternal: missing_scope', 'missing_scope')))
+        result = self.post(self.make(('a', 'b'), ('a', 'b')))
+        self.assertEqual(result.code, f'Not posted: Slack would not take the image (missing_scope: {MEANINGS["missing_scope"]}). {NOTHING}')
+        self.assertEqual(result.out, '')
+        self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal'] * 2)
+        self.assertEqual(len(self.upload.sent), 1)
+        self.assertFalse(os.path.exists(self.result))
+        self.assert_clean(result)
+
+    def test_an_upload_that_fails_stops_before_any_text_and_keeps_no_record(self):
+        def address(url):
+            return lambda: self.slack.uploads(url=url)
+
+        def file_id(value):
+            return lambda: self.slack.uploads(file_id=value)
+
+        def status(number):
+            return lambda: setattr(self.upload, 'status', number)
+
+        def error(value):
+            return lambda: setattr(self.upload, 'error', value)
+
+        def unreachable():
+            self.slack.respond('files.getUploadURLExternal', raising(SystemExit('files.getUploadURLExternal: Slack could not be reached (URLError)')))
+
+        def reset():
+            self.slack.respond('files.getUploadURLExternal', raising(ConnectionResetError()))
+        cases = {
+            'a hostile host': (address('https://files.slack.com.evil.com/x'), BAD_ADDRESS, 0),
+            'plain http': (address('http://files.slack.com/x'), BAD_ADDRESS, 0),
+            'a port': (address('https://files.slack.com:8443/x'), BAD_ADDRESS, 0),
+            'credentials': (address('https://user:pw@files.slack.com/x'), BAD_ADDRESS, 0),
+            'no address': (address(None), BAD_ADDRESS, 0),
+            'an odd file id': (file_id('f1'), NO_FILE_ID, 0),
+            'no file id': (file_id(None), NO_FILE_ID, 0),
+            'a 403': (status(403), f'Not posted: the upload address answered HTTP 403, not 200. {NOTHING}', 1),
+            'a redirect': (status(302), f'Not posted: the upload address answered HTTP 302, not 200. {NOTHING}', 1),
+            'no host': (error(urllib.error.URLError('no route')),
+                        f"Not posted: the image could not be sent to files.slack.com (URLError). An agent's sandbox must allow that host. {NOTHING}", 1),
+            'no answer for the address': (unreachable, 'Not posted: the image could not be uploaded '
+                                                       f'(files.getUploadURLExternal: Slack could not be reached (URLError)). {NOTHING}', 0),
+            'a reset for the address': (reset, f'Not posted: the image could not be uploaded (ConnectionResetError). {NOTHING}', 0)}
+        for why, (arrange, message, sent) in cases.items():
+            with self.subTest(why=why):
+                self.slack.uploads()
+                self.upload.status, self.upload.error = 200, None
+                arrange()
+                result = self.post(self.make(('a', 'b'), ('a', 'b')))
+                self.assertEqual((result.code, result.out), (message, ''))
+                self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal'])
+                self.assertEqual(len(self.upload.sent), sent)
+                self.assertFalse(os.path.exists(self.result))
+                self.assert_clean(result)
+
+    def test_a_refused_share_is_recorded_and_never_tried_again(self):
+        self.slack.refuse('files.completeUploadExternal', 'slack_connect_file_upload_sharing_blocked')
+        batch = self.make()
+        first = self.post(batch)
+        self.assertEqual(first.code, not_attached(1))
+        self.assertEqual(lines_of(first.out), [f'a: {link(1)}', refused_line('a', link(1)), f'Posted 1 ticket. Results: {self.result}'])
+        self.assertEqual(self.recorded()['a'], {'ts': '1700000001.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000002.000100',
+                                                'file_id': FILE_ID, 'file_share': 'refused',
+                                                'file_error': 'slack_connect_file_upload_sharing_blocked', 'link': link(1)})
+        self.assert_clean(first)
+        kept = self.recorded()
+        again = self.post(batch)
+        self.assertEqual((again.code, again.out), (first.code, first.out))
+        self.assertEqual(self.slack.calls, [])
+        self.assertEqual(self.upload.sent, [])
+        self.assertEqual(self.recorded(), kept)
+
+    def test_a_refused_share_does_not_stop_the_tickets_after_it(self):
+        self.slack.respond('files.completeUploadExternal', fails_once(self.tickets.Refused('files.completeUploadExternal: x', 'file_uploads_disabled')))
+        result = self.post(self.make(('a', 'b'), ('a', 'b')))
+        self.assertEqual(result.code, not_attached(1))
+        self.assertEqual(lines_of(result.out), [f'a: {link(1)}', refused_line('a', link(1), 'file_uploads_disabled: the workspace does not allow uploads'),
+                                                f'b: {link(2)}', f'Posted 2 tickets. Results: {self.result}'])
+        self.assertEqual([self.recorded()[i]['file_share'] for i in 'ab'], ['refused', 'done'])
+
+    def test_each_refused_image_is_counted(self):
+        self.slack.refuse('files.completeUploadExternal', 'file_uploads_disabled')
+        result = self.post(self.make(('a', 'b'), ('a', 'b')))
+        self.assertEqual(result.code, not_attached(2))
+
+    def test_a_share_that_stopped_halfway_stays_trying_and_is_never_made_again(self):
+        for why, failure, shown in (('unreachable', SystemExit(UNREACHABLE), UNREACHABLE),
+                                    ('a reset', ConnectionResetError(), 'ConnectionResetError'),
+                                    ('a short answer', http.client.IncompleteRead(b''), 'IncompleteRead')):
+            with self.subTest(why=why):
+                if os.path.exists(self.result):
+                    os.remove(self.result)
+                self.slack.respond('files.completeUploadExternal', raising(failure))
+                batch = self.make()
+                first = self.post(batch)
+                self.assertEqual((first.code, first.out), (stopped_line('a', shown), ''))
+                self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal', 'chat.postMessage', 'chat.postMessage',
+                                                        'files.completeUploadExternal'])
+                kept = self.recorded()
+                ts = kept['a']['ts']
+                self.assertEqual(kept['a'], {'ts': ts, 'channel': OTHER_CHANNEL, 'details_ts': kept['a']['details_ts'],
+                                             'file_id': FILE_ID, 'file_share': 'trying'})
+                self.assert_clean(first)
+                again = self.post(batch)
+                self.assertEqual(self.slack.methods(), ['chat.getPermalink'])
+                self.assertEqual(self.upload.sent, [])
+                self.assertEqual(again.code, not_attached(1))
+                where = f'https://example.com/{OTHER_CHANNEL}/p{ts}'
+                self.assertEqual(lines_of(again.out), [f'a: {where}', unknown_line('a', where), f'Posted 1 ticket. Results: {self.result}'])
+                self.assertEqual(self.recorded()['a'], dict(kept['a'], link=where))
+                third = self.post(batch)
+                self.assertEqual(self.slack.calls, [])
+                self.assertEqual((third.code, third.out), (again.code, again.out))
+
+    def test_a_share_slack_answers_without_naming_the_file_stays_trying(self):
+        for name, answer in (('none', {'ok': True}), ('other', {'ok': True, 'files': [{'id': 'F0000000009'}]}),
+                             ('text', {'ok': True, 'files': 'F0000000001'})):
+            with self.subTest(name=name):
+                self.slack.respond('files.completeUploadExternal', answer)
+                result = self.post(self.make(name=f'{name}.json'))
+                self.assertEqual(result.code, not_attached(1))
+                kept = self.read_json(f'{name}.result.json')['a']
+                self.assertEqual(lines_of(result.out)[:2], [f'a: {kept["link"]}', unknown_line('a', kept['link'])])
+                self.assertEqual(kept['file_share'], 'trying')
+
+    def test_a_rerun_after_a_stop_posts_what_is_missing_and_never_shares_the_stopped_image_again(self):
+        self.slack.respond('files.completeUploadExternal', fails_once(SystemExit(UNREACHABLE)))
+        batch = self.make(('a', 'b'), ('a', 'b'))
+        first = self.post(batch)
+        self.assertEqual(first.code, stopped_line('a', UNREACHABLE))
+        self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal'] * 2 + ['chat.postMessage', 'chat.postMessage',
+                                                                                    'files.completeUploadExternal'])
+        self.assertEqual(sorted(self.recorded()), ['a'])
+        again = self.post(batch)
+        self.assertEqual(self.slack.methods(), ['files.getUploadURLExternal', 'chat.getPermalink', 'chat.postMessage', 'chat.postMessage',
+                                                'files.completeUploadExternal', 'chat.getPermalink'])
+        self.assertEqual(len(self.upload.sent), 1)
+        self.assertEqual(len(self.slack.made('files.completeUploadExternal')), 1)
+        self.assertEqual(again.code, not_attached(1))
+        self.assertEqual([self.recorded()[i]['file_share'] for i in 'ab'], ['trying', 'done'])
+
+    def test_a_rerun_from_each_recorded_state(self):
+        old = {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL}
+        posted = dict(old, details_ts='1700000101.000100', link='https://example.com/old')
+        everything = ['files.getUploadURLExternal', 'chat.postMessage', 'chat.postMessage', 'files.completeUploadExternal', 'chat.getPermalink']
+        rows = {
+            'nothing': ({}, everything, 1, None, 'done'),
+            'only the first text': (old, ['files.getUploadURLExternal', 'chat.postMessage', 'files.completeUploadExternal', 'chat.getPermalink'],
+                                    1, None, 'done'),
+            'both texts, no share recorded': (posted, ['files.getUploadURLExternal', 'files.completeUploadExternal'], 1, None, 'done'),
+            'a share being tried': (dict(posted, file_share='trying'), [], 0, not_attached(1), 'trying'),
+            'a share refused': (dict(posted, file_share='refused', file_error='missing_scope'), [], 0, not_attached(1), 'refused'),
+            'a share made': (dict(posted, file_share='done'), [], 0, None, 'done'),
+            'a state nobody knows': (dict(posted, file_share='weird'), [], 0, not_attached(1), 'weird')}
+        for why, (state, methods, uploads, code, share) in rows.items():
+            with self.subTest(why=why):
+                batch = self.make()
+                self.write_json('batch.result.json', {'a': state} if state else {})
+                result = self.post(batch)
+                self.assertEqual(self.slack.methods(), methods)
+                self.assertEqual(len(self.upload.sent), uploads)
+                self.assertEqual(result.code, code)
+                self.assertEqual(self.recorded()['a']['file_share'], share)
+                self.assertEqual(self.uploaded_before_text, [1] * methods.count('chat.postMessage'))
+                self.assert_clean(result)
+
+    def test_a_rerun_never_shares_a_file_id_read_from_the_result_file(self):
+        self.write_json('batch.result.json', {'a': {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000101.000100',
+                                                    'file_id': 'F9999999999'}})
+        self.assertIsNone(self.post(self.make()).code)
+        self.assertEqual(self.slack.made('files.completeUploadExternal'), [
+            {'files': '[{"id": "F0000000001", "title": "image-1.png"}]', 'channel_id': OTHER_CHANNEL, 'thread_ts': '1700000100.000100'}])
+        self.assertEqual(self.recorded()['a']['file_id'], FILE_ID)
+
+    def test_a_rerun_prints_a_recorded_error_only_as_a_plain_word(self):
+        posted = {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000101.000100', 'link': 'https://example.com/old',
+                  'file_share': 'refused'}
+        for error, shown in (('missing_scope', f'missing_scope: {MEANINGS["missing_scope"]}'), ('some_new_word', 'some_new_word'),
+                             ('bad\nword', 'unknown_error'), ('Upper', 'unknown_error'), (42, 'unknown_error'), (None, 'unknown_error'),
+                             (TOKEN, 'unknown_error'), ('', 'unknown_error')):
+            with self.subTest(error=error):
+                batch = self.make()
+                self.write_json('batch.result.json', {'a': dict(posted, file_error=error)})
+                result = self.post(batch)
+                self.assertEqual(lines_of(result.out)[1], refused_line('a', 'https://example.com/old', shown))
+                self.assertEqual(self.slack.calls, [])
+                self.assertNotIn(TOKEN, result.out + str(result.code))
+
+    def test_a_changed_batch_or_image_after_the_dry_run_is_refused_before_any_call(self):
+        batch = self.make()
+        code = self.code(batch)
+        original = ImageBytes.png(extra=[chunk(b'tEXt', b'Comment\x00TOPSECRET')])[0]
+        changed = {
+            'the image': lambda: self.save('shot.png', ImageBytes.png(idat=chunk(b'IDAT', ImageBytes.IDAT_DATA[:-1] + b'\x99'))[0]),
+            'the text': lambda: self.make(details='*Details*\nAbout a, changed.'),
+            'the route': lambda: self.make(route='app#12')}
+        for why, change in changed.items():
+            with self.subTest(why=why):
+                self.save('shot.png', original)
+                self.make()
+                change()
+                self.slack.calls.clear()
+                result = self.run_main(batch, '--post', f'--code={code}')
+                self.assertEqual(result.code, 'Not posted: --code= is not the post code of this batch: the text or the image changed since '
+                                              'that dry run. Run the dry run again and show it.')
+                self.assertEqual((result.out, self.slack.calls, self.upload.sent), ('', [], []))
+                self.assertFalse(os.path.exists(self.result))
+
+    def test_a_rerun_needs_every_image_in_place(self):
+        batch = self.make()
+        self.assertIsNone(self.post(batch).code)
+        os.remove(self.image)
+        self.slack.calls.clear()
+        result = self.run_main(batch, '--post', '--code=' + '0' * 16)
+        self.assertEqual((result.code, result.out), (f'Not posted:\n  a: {self.image}: there is no such file', ''))
+        self.assertEqual(self.slack.calls, [])
 
 
 class UploadAddressTests(TicketsTestCase):

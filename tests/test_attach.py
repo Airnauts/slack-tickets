@@ -1,6 +1,6 @@
 """Attaching an image, the local half: reading a PNG or JPEG for a post, refusing everything else, removing its hidden data,
-and the dry runs with their post code. Every image is assembled from bytes here, and nothing is uploaded: with --post and
-an image the script still refuses. Nothing here reaches Slack, and a refusal makes no Slack call."""
+and the dry runs with their post code. Every image is assembled from bytes here, and nothing is uploaded: the upload flow
+is in test_upload.py. Nothing here reaches Slack, and a refusal makes no Slack call."""
 import binascii
 import hashlib
 import os
@@ -21,7 +21,6 @@ PATH = 'its path is empty or holds a control character'
 KIND = 'only a .png, .jpg or .jpeg file can be attached'
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
           'Export it upright, or as a PNG, and attach that')
-CANNOT_UPLOAD = 'Not posted: this version cannot upload an image yet. This run posted nothing.'
 
 
 def chunk(name, data=b''):
@@ -671,7 +670,7 @@ class PostCodeTests(AttachTestCase):
         self.assertNotIn(code, result.code + result.out)
         self.assertEqual(self.slack.calls, [])
 
-    def test_a_batch_post_with_an_image_is_bound_to_its_code_and_posts_nothing(self):
+    def test_a_batch_post_with_an_image_needs_its_code_and_a_wrong_one_posts_nothing(self):
         path = self.save('shot.png', ImageBytes.png()[0])
         batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
         code = self.code_of(self.run_main(batch).out)
@@ -681,9 +680,8 @@ class PostCodeTests(AttachTestCase):
         self.assertEqual(wrong.code, 'Not posted: --code= is not the post code of this batch: the text or the image changed since that dry run. '
                                      'Run the dry run again and show it.')
         self.assertNotIn(code, wrong.code)
-        right = self.run_main(batch, '--post', f'--code={code}')
-        self.assertEqual((right.code, right.out), (CANNOT_UPLOAD, ''))
         self.assertEqual(self.slack.calls, [])
+        self.assertEqual(self.upload.sent, [])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'batch.result.json')))
 
     def test_a_code_on_a_post_without_an_image_is_refused(self):

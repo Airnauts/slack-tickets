@@ -904,6 +904,15 @@ def mark(state, attach):
     return 'posted, image to attach' if 'file_share' not in state else 'posted, image not attached: drag it in by hand'
 
 
+def not_attached(name, state):
+    """The line for a ticket whose image is not known to be in its thread."""
+    where = state.get('link') or 'its thread'
+    if state.get('file_share') == 'refused':
+        return f'{name}: the image was not attached ({refusal(state.get("file_error"))}). The text is posted. Drag the file into the thread by hand: {where}'
+    return (f'{name}: it is not known whether the image is in the thread: Slack did not confirm it. Look at {where}, and drag the file '
+            'in by hand if it is missing. This batch never shares it again.')
+
+
 def post(path, flags):
     batch = load(path)
     tickets = batch.get('tickets', [])
@@ -943,9 +952,12 @@ def post(path, flags):
             print(f'Dry run: {count(len(tickets), "ticket")} for {channel}, nothing posted. Add --post to post.')
         return
 
-    if images:
-        sys.exit(f'Not posted: this version cannot upload an image yet. {NOTHING_POSTED}')
     tok = token()
+    uploaded = {}  # this run's own uploads: a share only ever uses one of these, never an id read back from the result file
+    for t in tickets:  # every image goes up first, private to the app, so a refused upload stops the run before any text
+        if t['id'] in images and 'file_share' not in done.get(t['id'], {}):
+            uploaded[t['id']] = upload(tok, images[t['id']])
+    missing = 0
     for t in tickets:
         state = done.setdefault(t['id'], {})
         if not state.get('ts'):
@@ -960,11 +972,30 @@ def post(path, flags):
             state['details_ts'] = reply['ts']
             save(result_path, done)
             time.sleep(1.2)
+        image = images.get(t['id'])
+        if image and 'file_share' not in state:
+            state['file_id'], state['file_share'] = uploaded[t['id']], 'trying'  # saved before the call: Slack takes a share once
+            save(result_path, done)
+            try:
+                if share(tok, uploaded[t['id']], image['name'], where, state['ts']):
+                    state['file_share'] = 'done'
+            except Refused as stop:
+                state['file_share'], state['file_error'] = 'refused', stop.error if isinstance(stop.error, str) else ''
+            except UNSURE as stop:
+                sys.exit(f'Not attached: {t["id"]}: it is not known whether the image reached the thread ({reason(stop)}). '
+                         'Run the batch again: it posts only what is missing, never this image again, and says where to look.')
+            save(result_path, done)
+            time.sleep(1.2)
         if not state.get('link'):
             state['link'] = call('chat.getPermalink', tok, read=True, channel=where, message_ts=state['ts']).get('permalink')
             save(result_path, done)
         print(f'{t["id"]}: {state.get("link")}')
+        if image and state.get('file_share') != 'done':
+            missing += 1
+            print(not_attached(t['id'], state))
     print(f'Posted {count(len(tickets), "ticket")}. Results: {result_path}')
+    if missing:
+        sys.exit(f'Not attached: {count(missing, "image")}. The texts are posted; each line above says why and where to drag the file by hand.')
 
 
 def fields(lines):
