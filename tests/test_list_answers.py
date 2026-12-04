@@ -18,7 +18,6 @@ APP = 'B0000000001'
 T1 = '1700000000.000100'
 T2 = '1700001000.000100'
 T3 = '1700002000.000100'
-DETAILS_TS = '1700000100.000100'
 IMAGE_TS = '1700000150.000100'
 
 TOP = '*Q: {question}*\n*Urgency:* :red_circle: Blocking · *Asked by:* {by}\n*Context:* Why it matters.'

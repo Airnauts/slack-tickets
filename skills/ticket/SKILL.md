@@ -107,8 +107,8 @@ token it is, and then whether the app can attach images. Then:
   reachable): tell the user what the script said, offer to lead them through the setup step that fixes it, and stop.
 - **`Attaching images: no`** on the last line is not a failure: tickets and replies work, and only attaching an image
   needs the app's `files:write`. Say so only when the user wants to attach an image, and offer the setup's part "Images
-  (optional)". A line that says `not known` means Slack did not name the app's scopes: try the image and read what the
-  script says.
+  (optional)". A line that says `not known` means Slack did not name the app's scopes: when the user wants an image
+  attached, go on as under "An image" in "Posting" and read what the script says.
 
 Do not set a token up for them, do not ask them to paste one into the chat, and never print the environment (`env`,
 `printenv`, `echo $SLACK_TICKETS_TOKEN`). Never run a Keychain command, to store the token or to read it:

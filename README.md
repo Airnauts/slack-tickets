@@ -174,7 +174,10 @@ for it to be made. A batch ticket takes `"attach": "<path>"` (a relative path is
   file into the thread.
 
 The upload was built from Slack's documentation and its tests use a stand-in for Slack. Try it first in a private
-channel, with the app invited and a screenshot of nothing private in a folder whose name does not start with a dot:
+channel.
+
+For the first try, invite the app to that channel and use a screenshot of nothing private, in a folder whose name does
+not start with a dot. Then:
 
 1. Run `tickets.py --check --channel=<test>`. It prints three lines. Note whether the last says `Attaching images: no,
    the app lacks files:write. ...` or `Attaching images: not known, ...`.
@@ -215,7 +218,7 @@ python3 skills/ticket/scripts/tickets.py --setup               the setup steps a
 python3 skills/ticket/scripts/tickets.py --sources-template    the template for the register of client documents
 python3 skills/ticket/scripts/tickets.py --sources             the register of client documents, if there is one
 python3 skills/ticket/scripts/tickets.py --list                one line per open ticket
-python3 skills/ticket/scripts/tickets.py batch.json            dry run
+python3 skills/ticket/scripts/tickets.py batch.json            dry run (a ticket may carry "route" and "attach")
 python3 skills/ticket/scripts/tickets.py batch.json --post     post the batch (with an "attach" image: --post --code=<code>)
 python3 skills/ticket/scripts/tickets.py --answers             new replies since the last check
 python3 skills/ticket/scripts/tickets.py --answers --all       every ticket with every reply
