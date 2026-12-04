@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,28 @@ PLEASE = "_Please answer in this message's thread, so the answer stays with the 
 
 Call = namedtuple('Call', 'method tok read payload')
 Result = namedtuple('Result', 'code out')
+
+
+class Hung(BaseException):
+    """Not an Exception: the script's own broad handlers must not swallow it."""
+
+
+@contextlib.contextmanager
+def within(seconds):
+    """Ends a block that waits for ever, such as an open() on a named pipe nobody writes to, with Hung, not a hung suite."""
+    if not hasattr(signal, 'setitimer'):
+        yield
+        return
+
+    def stop(number, frame):
+        raise Hung(f'still waiting after {seconds} seconds')
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def load_script():
@@ -138,6 +161,7 @@ class TicketsTestCase(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop('SLACK_TICKETS_CHANNEL', None)
         os.environ.pop('SLACK_TICKETS_TOKEN', None)
+        os.environ.pop('SLACK_TICKETS_STATE', None)
         # A scratch folder is never part of a repository that happens to hold the temporary folder.
         self.git_ceiling = os.path.dirname(self.tmp)
         clean_git_environment(self.git_ceiling)

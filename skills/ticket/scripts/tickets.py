@@ -14,17 +14,23 @@
   tickets.py --reply <ts> note.txt         dry run of a reply in a thread, a ticket's or any other: shows the message it starts with
   tickets.py --reply <ts> note.txt --post  posts it (a reply outside a ticket's thread starts with "*Reply* (<name>): ")
   tickets.py --close <ts>          marks a ticket closed with a check mark (the top-level message's timestamp)
+  tickets.py --reopen <ts>         takes this app's check mark off a ticket, so it is open again
   tickets.py --check               says which channel and whose token (never prints the token)
   tickets.py --setup               prints the setup steps and the Slack app manifest (needs nothing, calls nobody)
   tickets.py --sources-template    prints the template for the register of client documents
   tickets.py --sources             prints the register of client documents, if there is one
   tickets.py ... --channel=<id>    with any command: the channel for this run, when the project has none set
+  tickets.py ... --json            with --list, --answers, --talk or --thread: one JSON document, the form for tools
+  tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
+  tickets.py ...                   at most one of --reply, --close and --reopen in a call
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
   SLACK_TICKETS_CHANNEL   the channel's id, for example C0123456789
   SLACK_TICKETS_TOKEN     the Slack app's bot token (xoxb-...)
 Without SLACK_TICKETS_TOKEN the token is read from the macOS Keychain, service "slack-tickets"
 (store it with: security add-generic-password -U -s slack-tickets -a slack -w).
+A tool that checks the channel on its own may set a third, SLACK_TICKETS_STATE, to a name of up to 32 lowercase
+letters, digits and hyphens: what it was shown is then kept in .slack-tickets/state-<name>.json, apart from the rest.
 
 batch.json: {"tickets": [{"id": "refund-wording", "top": "...", "details": "..."}]}
 Texts are Slack mrkdwn: *bold* with single asterisks (the question and each label), one line per field,
@@ -33,6 +39,8 @@ Results go to batch.result.json beside the batch. What --answers and --talk alre
 was, is kept in .slack-tickets/state.json in the project (the main checkout, when run in a git worktree).
 """
 import datetime
+import errno
+import io
 import json
 import os
 import re
@@ -65,8 +73,17 @@ LABEL = re.compile(r'\*[^*\n]+\* \([^()\n]*[^\s()][^()\n]*\):').match
 # An underscore may stand beside the word (_@here_ is italic), a letter or digit before it makes an address.
 BROADCAST = re.compile(r'(?<![^\W_])@(channel|here|everyone|group)(?![^\W_])', re.I).search
 LINK = re.compile(r'<([a-z][a-z0-9+.-]*:[^|>\s]*)(?:\|[^>]*)?>|(https?://[^\s<>|]+)', re.I).finditer
+STATE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}').fullmatch
+WORKSPACE = re.compile(r'https://[A-Za-z0-9.-]{1,253}/').fullmatch  # auth.test's url, which is printed: a plain host and nothing else
+JSON_VERSION = 1
+NAMED_STATES = 50  # the callers' own states whose read bound --reopen moves back, at most
+NAMES_LISTED = 5  # of the states it leaves, named in the line that says so
+FILES_LISTED = 5  # file names per message in JSON
+FILE_LENGTH = 60
+ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--reply',
+         '--close', '--reopen')  # the order main() runs them in
 FLAGS = frozenset(('--list', '--answers', '--all', '--peek', '--talk', '--thread', '--reply', '--close', '--post', '--check', '--setup',
-                   '--sources', '--sources-template'))
+                   '--sources', '--sources-template', '--json', '--reopen'))
 CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 LINE_BREAKS = re.compile(r'[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]')
 # Not Cn (unassigned): an old Python's tables would take a new emoji for one.
@@ -123,6 +140,18 @@ def show_file(title, name):
         pass
 
 
+def open_plain(path):
+    """path opened for reading, as bytes, through no link and without waiting on a pipe."""
+    return open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)))
+
+
+def why_not(info):
+    """Why a file that was just opened must not be read, from its fstat; '' when it may."""
+    return ('not a plain file' if not stat.S_ISREG(info.st_mode)
+            else 'it has more than one name' if info.st_nlink != 1
+            else 'over 1 MB' if info.st_size > 1_000_000 else '')
+
+
 def sources():
     """The register of client documents: the project's (this checkout, then the main checkout), else the one under the
     home folder. Never raises. Reads only a plain file with one name and at most 1 MB, reached through no link, so it
@@ -141,12 +170,9 @@ def sources():
         if any(os.path.islink(os.path.join(base, *names[:depth])) for depth in range(1, len(names) + 1)):
             print(f'(Not read: {path} is reached through a link.)')
             continue
-        try:  # no following of a link and no waiting on a pipe; the checks and the read use one descriptor
-            with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))) as source:
-                info = os.fstat(source.fileno())
-                refusal = ('not a plain file' if not stat.S_ISREG(info.st_mode)
-                           else 'it has more than one name' if info.st_nlink != 1
-                           else 'over 1 MB' if info.st_size > 1_000_000 else '')
+        try:  # the checks and the read use one descriptor
+            with open_plain(path) as source:
+                refusal = why_not(os.fstat(source.fileno()))
                 text = '' if refusal else source.read(1_000_000).decode('utf-8')
         except FileNotFoundError:
             continue
@@ -253,16 +279,52 @@ def count(number, noun):
     return f'{number} {noun}' + ('' if number == 1 else 's')
 
 
-def save(path, value):
+def open_to_replace(path):
+    """path opened for writing, and emptied only once it passes what reading a state file asks: no link, no waiting on a pipe
+    (opening one for writing blocks until something reads it), and a plain file of one name and at most 1 MB."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags, 0o666)
+    except OSError as error:
+        if error.errno == errno.ENXIO:  # a pipe nobody reads, or a socket
+            raise OSError(0, 'not a plain file') from error
+        raise
+    try:
+        refusal = why_not(os.fstat(fd))
+        if refusal:
+            raise OSError(0, refusal)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, 'w', encoding='utf-8')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def save(path, value, guarded=False):
+    text = io.StringIO()
+    json.dump(value, text, indent=2)  # before the file is opened: a value JSON cannot hold must not truncate it
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as out:
-        json.dump(value, out, indent=2)
+    with (open_to_replace(path) if guarded else open(path, 'w', encoding='utf-8')) as out:
+        out.write(text.getvalue())
 
 
 def load(path):
     try:
         with open(path, encoding='utf-8') as source:
             return json.load(source)
+    except FileNotFoundError:
+        return {}
+
+
+def load_state(path):
+    """A state file's JSON, opened as the register is: {} when there is no file, an OSError when it is not a plain file of at
+    most 1 MB. A planted file may be a pipe, a link or huge, and --list reads it too."""
+    try:
+        with open_plain(path) as source:
+            refusal = why_not(os.fstat(source.fileno()))
+            if refusal:
+                raise OSError(0, refusal)
+            return json.loads(source.read().decode('utf-8'))
     except FileNotFoundError:
         return {}
 
@@ -283,6 +345,27 @@ def state_paths():
     return [os.path.join(root, '.slack-tickets', 'state.json') for root in roots]
 
 
+def state_name():
+    """The caller's own state, or '' for the shared one: SLACK_TICKETS_STATE, or --state=<name> when that names no other."""
+    value = os.environ.get('SLACK_TICKETS_STATE', '').strip()
+    named = {a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--state=')}
+    if value and not STATE_NAME(value):  # never printed, as with the channel
+        sys.exit('SLACK_TICKETS_STATE is set, but not to a state name (up to 32 lowercase letters, digits and hyphens). '
+                 'Correct it where it is set.')
+    if not all(STATE_NAME(name) for name in named):
+        sys.exit('--state=<name> takes a state name: up to 32 lowercase letters, digits and hyphens.')
+    names = (named | {value}) - {''}
+    if len(names) > 1:
+        sys.exit('--state names one state, and only when SLACK_TICKETS_STATE is not set to another.')
+    return next(iter(names), '')
+
+
+def state_files(name=''):
+    """The places of one state, in state_paths()'s order: state.json, or state-<name>.json for a caller's own."""
+    paths = state_paths()
+    return paths if not name else [os.path.join(os.path.dirname(path), f'state-{name}.json') for path in paths]
+
+
 def state_path():
     """The shared file: the first of state_paths()."""
     return state_paths()[0]
@@ -293,17 +376,24 @@ def linked(path):
     return os.path.islink(path) or os.path.islink(os.path.dirname(path))
 
 
-def git_exit(folder, *args):
-    """The exit code of one git command run in folder, or None when git is not there, hangs or the folder is not usable."""
+def git_run(folder, *args):
+    """One git command run in folder, or None when git is not there, hangs or the folder is not usable."""
     try:
-        return subprocess.run(['git', '-C', folder, *args], capture_output=True, text=True, timeout=10).returncode
+        return subprocess.run(['git', '-C', folder, *args], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
+def git_exit(folder, *args):
+    """The exit code of one git command run in folder, or None when git could not run it."""
+    found = git_run(folder, *args)
+    return None if found is None else found.returncode
+
+
 def tracked(path):
     """True when git tracks the state file: a file that arrives with a branch, never the script's own."""
-    return git_exit(os.path.dirname(os.path.dirname(path)), 'ls-files', '--error-unmatch', '--', '.slack-tickets/state.json') == 0
+    pathspec = ':(icase).slack-tickets/' + os.path.basename(path)  # a file system that ignores letter case opens STATE.json as state.json
+    return git_exit(os.path.dirname(os.path.dirname(path)), '--no-literal-pathspecs', 'ls-files', '--error-unmatch', '--', pathspec) == 0
 
 
 def believable(last):
@@ -316,7 +406,7 @@ def believable(last):
 
 def read_state(path):
     """The believable part of one state file. Raises on a file that is oddly shaped or unreadable."""
-    state = {} if linked(path) or not os.path.lexists(path) or tracked(path) else load(path)
+    state = {} if linked(path) or not os.path.lexists(path) or tracked(path) else load_state(path)
     times = {key: {ts: last for ts, last in state.get(key, {}).items() if isinstance(last, str) and believable(last)}
              for key in ('seen', 'hinted', 'waiting')}
     names = {user: one_line(str(name)) for user, name in state.get('names', {}).items()}
@@ -326,14 +416,14 @@ def read_state(path):
     return dict(times, names=names, bounds=bounds)
 
 
-def recall():
-    """What --answers remembered, read as something a stranger could have put in the project, from every place
+def recall(name=''):
+    """What --answers remembered in one state, read as something a stranger could have put in the project, from every place
     state_paths() names: the later timestamp per reply, hint or waiting thread wins, the first name per user stays, the earliest
     bound of each channel wins (an odd one means reading all of that channel). A missing, unreadable, linked, tracked or oddly shaped file
     counts as nothing remembered. Never raises."""
     seen, hinted, waiting, names, bounds = {}, {}, {}, {}, {}
     try:
-        paths = state_paths()
+        paths = state_files(name)
     except Exception:  # whatever the surroundings are, --list must still load with the skill
         paths = []
     for path in paths:
@@ -353,6 +443,8 @@ def recall():
 
 
 def write_state(path, state):
+    """state may be a function of the path that returns what to write: it runs after every check, so what it read is as fresh as
+    can be at the write."""
     folder = os.path.dirname(path)
     if linked(path):
         raise OSError(0, 'a link stands in its place')
@@ -364,18 +456,19 @@ def write_state(path, state):
             out.write('*\n')
     except FileExistsError:
         pass
-    if git_exit(os.path.dirname(folder), 'check-ignore', '-q', '--', '.slack-tickets/state.json') == 1:
+    if git_exit(os.path.dirname(folder), 'check-ignore', '-q', '--', '.slack-tickets/' + os.path.basename(path)) == 1:
         raise OSError(0, 'git would not ignore it')
-    save(path, state)
+    save(path, state(path) if callable(state) else state, guarded=True)
 
 
-def remember(state):
-    """Saves what was shown. A folder that cannot be written costs a repeat next time, not the answers just printed."""
+def remember(state, name='', say=print):
+    """Saves what was shown, in the caller's state. A folder that cannot be written costs a repeat next time, not the
+    answers just printed. Returns whether it was written somewhere."""
     try:
-        paths = state_paths()
+        paths = state_files(name)
     except OSError as error:  # the current folder may be gone
-        print(f'What was shown could not be remembered ({error.strerror}). The same replies will show as new next time.')
-        return
+        say(f'What was shown could not be remembered ({error.strerror}). The same replies will show as new next time.')
+        return False
     failed = []
     for path in paths:
         try:
@@ -384,10 +477,24 @@ def remember(state):
             failed.append((path, error.strerror))
             continue
         if failed:
-            print(f'Remembered in this checkout only ({path}). The shared file could not be used ({failed[0][0]}: {failed[0][1]}).')
-        return
+            say(f'Remembered in this checkout only ({path}). The shared file could not be used ({failed[0][0]}: {failed[0][1]}).')
+        return True
     tried = '; '.join(f'{path}: {reason}' for path, reason in failed)
-    print(f'What was shown could not be remembered ({tried}). The same replies will show as new next time.')
+    say(f'What was shown could not be remembered ({tried}). The same replies will show as new next time.')
+    return False
+
+
+def remember_run(found, say=print):
+    """Saves what a reading command showed. A bound that --reopen moved back after the command began stays moved back: the
+    command read that ticket as closed."""
+    state, name, channel, began = found['state'], found['name'], found['channel'], found['started']
+
+    def settled(path):
+        moved, mine = recall(name)['oldest_open'].get(channel), state['oldest_open'].get(channel)
+        if moved and mine and began and float(moved) < min(float(began), float(mine)):
+            state['oldest_open'][channel] = moved
+        return state
+    return remember(settled, name, say)
 
 
 def problems(tickets):
@@ -469,16 +576,24 @@ def looks_like_ticket(message):
     return (message.get('text') or '').lstrip().startswith('*Q:') and not is_ticket(message)
 
 
+def lookalike_count(messages):
+    return sum(1 for m in messages if looks_like_ticket(m))
+
+
 def lookalikes(messages):
     """The line that counts messages starting like a ticket that is_ticket() left out, so a wrong rule shows."""
-    found = sum(1 for m in messages if looks_like_ticket(m))
+    found = lookalike_count(messages)
     return [f'Not tickets, though they start with *Q: (no Urgency or Asked by field), in what was read: {found}.'] if found else []
+
+
+def conversation_count(messages):
+    return sum(1 for m in messages if by_people(m) and not looks_like_ticket(m))
 
 
 def conversation(messages):
     """The line that says the channel carries messages by people besides the tickets; none when it does not. A message
     the look-alike line already counts is not counted again."""
-    found = sum(1 for m in messages if by_people(m) and not looks_like_ticket(m))
+    found = conversation_count(messages)
     return [f'Not tickets, top-level messages by people, in what was read: {found}.'] if found else []
 
 
@@ -549,6 +664,11 @@ def thread_size(top, fallback):
     return top['reply_count'] if isinstance(top.get('reply_count'), int) else fallback
 
 
+def through_app(message, side):
+    """A person's message that another app sent for them."""
+    return bool(message.get('user') and message.get('bot_id') and side not in (THIS_APP, AN_APP))
+
+
 class People:
     """Names and sides of the people in the channel. Names are kept in the state; users.info is asked once per run."""
 
@@ -566,13 +686,25 @@ class People:
                 self.profiles[user] = None
         return self.profiles[user]
 
-    def name(self, user):
+    def known(self, user):
+        """The user's name, or None when there is no user or Slack does not know them."""
         if user and user not in self.names:
             found = self.profile(user)
             if found is None:
-                return 'someone'
+                return None
             self.names[user] = one_line(found.get('real_name') or found.get('name') or user)
-        return self.names.get(user) or user or 'someone'
+        return self.names.get(user) or user or None
+
+    def name(self, user):
+        return self.known(user) or 'someone'
+
+    def lookup(self, user):
+        """known() for a lookup that only the JSON form makes: None when it fails, and it is not tried again."""
+        try:
+            return self.known(user)
+        except (SystemExit, Exception):  # call() fails through sys.exit
+            self.profiles[user] = None
+            return None
 
     def plain(self, text, look_up=True):
         text = re.sub(r'<@(\w+)(?:\|[^>]*)?>', lambda m: '@' + (self.name(m.group(1)) if look_up else self.names.get(m.group(1), 'someone')), clean(text or ''))
@@ -583,12 +715,16 @@ class People:
         """The side and the name for a script line: a name cannot carry the marks of a field of the line."""
         name = ' '.join(re.sub(r'[|\[\]:]', ' ', self.name(message.get('user'))).split()) or 'someone'
         side = self.side(message)
-        through = ' (through an app)' if message.get('user') and message.get('bot_id') and side not in (THIS_APP, AN_APP) else ''
+        through = ' (through an app)' if through_app(message, side) else ''
         return f'{side}: {cut(name, FIELD_LENGTH)}{through}'
 
     def ours(self, message):
         user, bot = message.get('user'), message.get('bot_id')
         return bool((bot and bot == self.own.get('bot_id')) or (user and user == self.own.get('user_id')))
+
+    def this_app(self, message):
+        """ours() for the JSON: None when Slack did not say which user or app the token is."""
+        return self.ours(message) if self.own.get('user_id') or self.own.get('bot_id') else None
 
     def person(self, message):
         return self.side(message) not in (THIS_APP, AN_APP)
@@ -618,8 +754,11 @@ class People:
         return INSIDE if home == team else OUTSIDE if home else UNKNOWN
 
 
-def listing():
-    """One line per open ticket. Claude Code loads it into the skill's text, so it never exits with an error."""
+def listing(json_form=False):
+    """One line per open ticket, or one JSON document. Claude Code loads it into the skill's text, so it never exits with an error."""
+    if json_form:
+        run_json('list', list_data, list_json, never_fail=True)
+        return
     try:
         lines = list_lines()
     except SystemExit as stop:
@@ -635,32 +774,59 @@ def listing():
             pass
 
 
-def list_lines():
-    channel, tok = channel_id(), token()
-    state = recall()
+def list_data():
+    """What --list shows, for either form. Raises as any reading command does; listing() catches it. The token's own ids
+    are only what the check marks already asked for: --list asks Slack for nothing else."""
+    channel, tok, name = channel_id(), token(), state_name()
+    state = recall(name)
     messages, since = read_from(channel, tok, state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
-    is_closed = closer(tok)
+    own = asker(tok)
+    is_closed = closer(tok, own)
     still_open = [t for t in tickets if not is_closed(t)]
+    return {'channel': channel, 'tok': tok, 'name': name, 'state': state, 'messages': messages, 'since': since, 'open': still_open,
+            'own': own(ask=False) or {}}
+
+
+def list_lines():
+    found = list_data()
+    since = found['since']
     read = f', read from {datetime.datetime.fromtimestamp(float(since)).strftime("%b %d")} on' if since else ''
-    lines = [f'Channel {channel}: {len(still_open)} open{read}. Open tickets, oldest first:']
-    return lines + [ticket_line(t, state['seen']) for t in still_open] + lookalikes(messages) + conversation(messages)
+    named = f', state {found["name"]}' if found['name'] else ''
+    lines = [f'Channel {found["channel"]}{named}: {len(found["open"])} open{read}. Open tickets, oldest first:']
+    return (lines + [ticket_line(t, found['state']['seen']) for t in found['open']]
+            + lookalikes(found['messages']) + conversation(found['messages']))
+
+
+def ticket_fields(t):
+    """A ticket's question, urgency and asker as --list reads them, before they are cut; None for a field it lacks."""
+    lines = re.sub(r'<[^>|]*\|([^>]*)>', r'\1', clean(t.get('text') or '')).split('\n')
+    parts = fields(lines[1:])
+    level = next((part[len('Urgency:'):].strip() for part in parts if part.startswith('Urgency:')), None)
+    by = next((part[len('Asked by:'):].strip() for part in parts if part.startswith('Asked by:')), None)
+    return lines[0].strip('* ').removeprefix('Q:').strip(), level, by
+
+
+def short_level(level):
+    return cut(re.sub(r':[a-z_]+:', '', level).strip() or level, FIELD_LENGTH)
+
+
+def news(t, seen):
+    """Someone besides its author replied after what this state last showed: --list's NEW since the last check."""
+    return bool(repliers(t)) and float(t.get('latest_reply', '0')) > float(seen.get(t['ts'], '0'))
 
 
 def ticket_line(t, seen):
     """The --list line of one open ticket."""
-    lines = re.sub(r'<[^>|]*\|([^>]*)>', r'\1', clean(t.get('text') or '')).split('\n')
-    parts = fields(lines[1:])
-    level = next((part[len('Urgency:'):].strip() for part in parts if part.startswith('Urgency:')), '?')
-    level = cut(re.sub(r':[a-z_]+:', '', level).strip() or level, FIELD_LENGTH)
-    by = cut(next((part[len('Asked by:'):].strip() for part in parts if part.startswith('Asked by:')), ''), FIELD_LENGTH)
+    question, level, by = ticket_fields(t)
+    level = short_level('?' if level is None else level)
+    by = cut(by or '', FIELD_LENGTH)
     day = datetime.datetime.fromtimestamp(float(t['ts'])).strftime('%b %d')
     thread = t.get('reply_count', 0)
     # The ticket's own Details reply comes from its author; anyone else in the thread is an answer or a routing tag.
     others = repliers(t)
-    unread = bool(others) and float(t.get('latest_reply', '0')) > float(seen.get(t['ts'], '0'))
-    fresh = (', others replied' if others else ', no reply yet') + (', NEW since the last check' if unread else '')
-    question = cut(lines[0].strip('* ').removeprefix('Q:').strip(), QUESTION_LENGTH)
+    fresh = (', others replied' if others else ', no reply yet') + (', NEW since the last check' if news(t, seen) else '')
+    question = cut(question, QUESTION_LENGTH)
     person = '' if t.get('bot_id') else "; posted from a person's account"
     return f'- {question} [{level}; {day}{" by " + by if by else ""}{person}; thread {thread}{fresh}; ts {t["ts"]}]'
 
@@ -702,7 +868,7 @@ def reply(ts, path, flags):
         sys.exit('Not posted: a reply needs some text, mentions nobody and fits one message.')
     if not TIMESTAMP(ts):
         sys.exit("Not posted: the first argument is the thread's timestamp, as printed by --answers or --talk (like 1700000000.000100).")
-    channel = channel_id()
+    channel, name = channel_id(), state_name()
     try:
         tok = token()
     except SystemExit:
@@ -720,7 +886,7 @@ def reply(ts, path, flags):
     dry = '--post' not in flags
     target = ''
     if top:
-        people = People(tok, recall()['names'], us(tok))
+        people = People(tok, recall(name)['names'], us(tok))
         try:  # the lookups for the name come before the post, and the lines are printed only once it succeeded
             target = (f'It starts with: {when(ts)} | {"a ticket" if is_ticket(top) else "not a ticket"} | '
                       f'thread {thread_size(top, 0)} | {people.who(top)}\n  '
@@ -746,32 +912,50 @@ def same_author(one, other):
 
 
 def us(tok):
-    """The token's own user, bot and workspace ids from auth.test; none when Slack does not say."""
+    """The token's own user, bot and workspace ids and the workspace's address from auth.test; none when Slack does not say."""
     try:
         who = call('auth.test', tok)
-        return {key: who[key] for key in ('user_id', 'bot_id', 'team_id') if isinstance(who.get(key), str) and who[key]}
+        return {key: who[key] for key in ('user_id', 'bot_id', 'team_id', 'url') if isinstance(who.get(key), str) and who[key]}
     except (SystemExit, Exception):  # call() fails through sys.exit; --list must not fail over it, and a miss leaves a ticket open
         return {}
 
 
-def identity(tok):
-    """The token's own user and bot ids, or none when Slack does not say, so that a check mark then reads as open."""
-    own = us(tok)
-    return {own[key] for key in ('user_id', 'bot_id') if key in own}
+def asker(tok):
+    """us(tok), asked once and only when first needed, so that closer() and the JSON's own flags share one auth.test.
+    Called with ask=False it gives what was already asked, else None."""
+    found = []
+
+    def own(ask=True):
+        if ask and not found:
+            found.append(us(tok))
+        return found[0] if found else None
+    return own
 
 
-def closer(tok):
+def identity(tok, found=None):
+    """The token's own user and bot ids, from auth.test or from what it already answered; none when Slack does not say,
+    so that a check mark then reads as open."""
+    found = us(tok) if found is None else found
+    return {found[key] for key in ('user_id', 'bot_id') if key in found}
+
+
+def check_marks(ticket):
+    """Who put a check mark on a ticket."""
+    return {u for r in ticket.get('reactions') or [] if r.get('name') == CLOSED for u in r.get('users') or []}
+
+
+def closer(tok, own=None):
     """A test for a closed ticket: a check mark from its author or from this token, whose ids are asked for once and
-    only when a check mark comes from someone else."""
+    only when a check mark comes from someone else. own, when given, is an asker() to share that one call with."""
     me = None
 
     def is_closed(ticket):
         nonlocal me
-        users = {u for r in ticket.get('reactions') or [] if r.get('name') == CLOSED for u in r.get('users') or []}
+        users = check_marks(ticket)
         if not users or ticket.get('user') in users:
             return bool(users)
         if me is None:
-            me = identity(tok)
+            me = identity(tok, own() if own else None)
         return bool(users & me)
     return is_closed
 
@@ -817,19 +1001,160 @@ def close(ts):
     print(f'Closed {ts}.')
 
 
-def answers(flags):
+def state_names():
+    """The names of the callers' own states kept in the project, in either place, sorted. A file name is read as a case-blind
+    disk reads it, in lower case. Files that git tracks, links and anything but a regular file are no state. Never raises."""
+    found = set()
+    try:
+        folders = [os.path.dirname(path) for path in state_paths()]
+    except OSError:
+        return []
+    for folder in folders:
+        try:
+            files = [] if os.path.islink(folder) else os.listdir(folder)
+            tracked_files = git_run(os.path.dirname(folder), '--no-literal-pathspecs', 'ls-files', '-z', '--', ':(icase).slack-tickets')
+        except OSError:
+            continue
+        held = {path.lower() for path in tracked_files.stdout.split('\0')} if tracked_files and tracked_files.returncode == 0 else set()
+        for file in files:
+            name = file.lower()
+            name = name[len('state-'):-len('.json')] if name.startswith('state-') and name.endswith('.json') else ''
+            try:
+                plain = stat.S_ISREG(os.lstat(os.path.join(folder, file)).st_mode)
+            except OSError:
+                continue
+            if STATE_NAME(name) and plain and f'.slack-tickets/state-{name}.json' not in held:
+                found.add(name)
+    return sorted(found)
+
+
+def lowered(path, channel, ts):
+    """The state file at path as it is now, read just before it is written, with only the channel's bound moved back to ts when it
+    is later. A bound that is odd already means reading all of the channel."""
+    state = load_state(path)
+    found = state.setdefault('oldest_open', {}) if isinstance(state, dict) else None
+    if not isinstance(found, dict):
+        raise OSError(0, 'it is not a state file')
+    kept = found.get(channel)
+    if channel not in found or (isinstance(kept, str) and TIMESTAMP(kept) and believable(kept) and float(kept) > float(ts)):
+        found[channel] = ts
+    return state
+
+
+def lower_state(name, channel, ts):
+    """Moves the read bound of channel back to ts in every place the state is kept that holds a later one. Returns '' when it
+    is moved, or needs no move, 'here' when the shared place could not be written and only this checkout's own copy took it, and
+    'failed' when no place gives the bound on a merged read, whatever could not be read or written. A file that cannot be
+    read or written costs that state and no other, and is left as it was."""
+    try:
+        paths = state_files(name)
+    except Exception:  # the current folder may be gone
+        return 'failed'
+    gives = unread = blocked = shared_blocked = wrote = False
+    for number, path in enumerate(paths):
+        try:
+            held = read_state(path)['bounds'].get(channel)
+        except Exception:
+            unread = True
+            continue
+        if held is None:
+            continue
+        if float(held or 0) > float(ts):  # a place with no bound, or an odd one, already means reading all of the channel
+            try:
+                write_state(path, lambda found: lowered(found, channel, ts))
+                wrote = True
+            except Exception:
+                blocked, shared_blocked = True, shared_blocked or number == 0
+                continue
+        gives = True
+    if blocked and not gives and len(paths) > 1:  # the earlier bound wins in a merged read, so this checkout's copy is enough
+        try:
+            write_state(paths[1], lambda found: lowered(found, channel, ts))
+            gives = wrote = True
+        except Exception:
+            pass
+    if not gives and (blocked or unread):
+        return 'failed'
+    return 'here' if shared_blocked and wrote else ''
+
+
+def lower_bounds(channel, ts):
+    """Moves the read bound of channel back to ts, never forward, in the shared state and in each caller's own, so a
+    ticket opened again at ts is read from every caller's next command on. Says which states only this checkout's copy took.
+    Returns the states it could not move and the named states it left alone, past the first NAMED_STATES."""
+    names = state_names()
+    moved = [(name or 'shared', lower_state(name, channel, ts)) for name in [''] + names[:NAMED_STATES]]
+    here = [name for name, result in moved if result == 'here']
+    if here:
+        print(f'The read bound was moved back in this checkout only for: {", ".join(here)}.')
+    return [name for name, result in moved if result == 'failed'], names[NAMED_STATES:]
+
+
+def reopen(ts):
+    """Takes this token's check mark off a ticket. When the ticket is then open, every state's read bound moves back to
+    it, so --list shows it at once. Its author's check mark stays: a token can take off only its own."""
+    if not TIMESTAMP(ts):
+        sys.exit("Not reopened: the argument is the ticket's timestamp, as printed by --answers (like 1700000000.000100).")
     channel, tok = channel_id(), token()
-    state = recall()
+    try:
+        ticket = ticket_at(ts, tok, channel)
+    except SystemExit as stop:  # a ts of another channel
+        if stop.code != 'conversations.replies: thread_not_found':
+            raise
+        ticket = None
+    if not ticket:
+        sys.exit('Not reopened: that timestamp is not a ticket in this channel.')
+    author = ticket.get('user')
+    try:  # all that can raise from the ticket's own data, before anything is removed
+        marks = check_marks(ticket)
+        held_by_author = bool(author) and author in marks
+    except (TypeError, AttributeError):
+        sys.exit('Not reopened: the ticket carries reactions in a shape this script does not know, so nothing was taken off.')
+    try:
+        call('reactions.remove', tok, channel=channel, timestamp=ts, name=CLOSED)
+        removed = True
+    except SystemExit as stop:
+        if stop.code != 'reactions.remove: no_reaction':
+            raise
+        removed = False
+    me = identity(tok)
+    ours = f"Took this app's check mark off {ts}." if removed else f"This app's check mark was not on {ts}."
+    if not me:  # Slack did not say whose token this is, so the author's check mark cannot be told from ours
+        print(ours)
+        print("Whether its author's check mark is still on it could not be checked: tickets.py --list shows whether it is open.")
+    elif held_by_author and author not in me:
+        print(ours)
+        print("Still closed by its author's check mark: only its author can take it off, in Slack.")
+        return
+    else:
+        print(f'Reopened {ts}.' if removed else f'Already open {ts}.')
+    sys.stdout.flush()  # said before any state file is touched: a state may be hostile
+    failed, left = lower_bounds(channel, ts)
+    if failed:
+        print(f'The read bound could not be moved back for: {", ".join(failed)}. There the ticket may stay off the list '
+              'until tickets.py --answers --all runs.')
+    if left:
+        more = f' (and {len(left) - NAMES_LISTED} more)' if len(left) > NAMES_LISTED else ''
+        print(f'The read bound was not moved back for {count(len(left), "more named state")}: {", ".join(left[:NAMES_LISTED])}{more}.')
+
+
+def answers_data(flags, json_form=False):
+    """What --answers shows, and the state to remember after it, for either form. Every lookup is made here, the
+    prose's in the order the lines print, so both forms show the same replies under the same names."""
+    channel, tok, name = channel_id(), token(), state_name()
+    state = recall(name)
+    started = state['oldest_open'].get(channel, '')
     names, seen = state.setdefault('names', {}), state.setdefault('seen', {})
     hinted = state.setdefault('hinted', {})
+    before = dict(seen)
+    own = asker(tok)
     people = People(tok, names)
-    name, plain = people.name, people.plain
-    show_all = '--all' in flags
-    messages, _ = read_from(channel, tok, '' if show_all else state['oldest_open'].get(channel, ''))
+    show_all, peek = '--all' in flags, '--peek' in flags
+    messages, since = read_from(channel, tok, '' if show_all else state['oldest_open'].get(channel, ''))
     tickets = [m for m in messages if is_ticket(m)]
-    is_closed = closer(tok)
+    is_closed = closer(tok, own)
 
-    open_count, shown = 0, 0
+    open_count, shown = 0, []
     for ticket in tickets:
         closed = is_closed(ticket)
         open_count += 0 if closed else 1
@@ -844,54 +1169,244 @@ def answers(flags):
         offered = [] if closed or repliers(ticket) else hints(ticket, messages)
         new_hints = [m for m in offered if show_all or float(m['ts']) > float(hinted.get(ticket['ts'], '0'))]
         if not fresh and not new_hints and not show_all:
-            if fetched and '--peek' not in flags:  # nothing to show, so no need to read it again until it grows
+            if fetched and not peek:  # nothing to show, so no need to read it again until it grows
                 seen[ticket['ts']] = latest
             continue
-        lines = plain(ticket['text']).split('\n')
+        lines = people.plain(ticket['text']).split('\n')
+        poster = None if ticket.get('bot_id') else people.name(ticket.get('user'))
+        said = [(reply, people.plain(reply.get('text')), people.known(reply.get('user'))) for reply in fresh]
+        noted = [(m, cut(one_line(people.plain(m.get('text'), look_up=False)), HINT_LENGTH), people.known(m.get('user')))
+                 for m in new_hints]
+        shown.append({'ticket': ticket, 'closed': closed, 'lines': lines, 'poster': poster, 'replies': said, 'hints': noted})
+        if not peek and not show_all:
+            seen[ticket['ts']] = latest
+            if new_hints:
+                hinted[ticket['ts']] = new_hints[-1]['ts']
+    if json_form and shown:  # after the prose's lookups: a hint shows only the names looked up before it
+        people.own = own()
+        for item in shown:
+            item['posted_by'] = poster_json(item['ticket'], people, look_up=True)
+    if not peek:
+        newest, kept = bound(tickets, is_closed), state['oldest_open'].get(channel, '')
+        if not show_all or not kept or (newest and float(newest) < float(kept)) or all(t['ts'] != kept for t in tickets):
+            state['oldest_open'][channel] = newest
+    return {'channel': channel, 'name': name, 'state': state, 'started': started, 'before': before, 'people': people, 'messages': messages,
+            'since': since, 'shown': shown, 'open': open_count, 'all': show_all, 'peek': peek}
+
+
+def answers_prose(found):
+    for item in found['shown']:
+        ticket, lines = item['ticket'], item['lines']
         question = cut(lines[0].strip('*').strip(), QUESTION_LENGTH)
         parts = fields(lines)
         urgency = cut(next((part for part in parts if part.startswith('Urgency:')), ''), FIELD_LENGTH)
         by = next((' by ' + cut(part[len('Asked by:'):].strip(), FIELD_LENGTH) for part in parts if part.startswith('Asked by:')), '')
-        poster = '' if ticket.get('bot_id') else f" | posted from a person's account ({name(ticket.get('user'))})"
-        print(f'[{"closed" if closed else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{poster}')
-        for reply in fresh:
-            body = plain(reply.get('text')).replace('\n', '\n      ')
+        poster = '' if item['poster'] is None else f" | posted from a person's account ({item['poster']})"
+        print(f'[{"closed" if item["closed"] else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{poster}')
+        for reply, body, author in item['replies']:
+            body = body.replace('\n', '\n      ')
             files = f' [{len(reply["files"])} file(s) attached]' if reply.get('files') else ''
-            print(f'    {name(reply.get("user"))}, {when(reply["ts"])}: {body}{files}')
-        if new_hints:
+            print(f'    {author or "someone"}, {when(reply["ts"])}: {body}{files}')
+        if item['hints']:
             print('  Not in its thread: posted in the channel after it, by others, and may be unrelated:')
-            for m in new_hints:
-                text = one_line(plain(m.get('text'), look_up=False))
-                print(f'    > {name(m.get("user"))}, {when(m["ts"])}: {cut(text, HINT_LENGTH)}')
-        shown += 1
-        if '--peek' not in flags and not show_all:
-            seen[ticket['ts']] = latest
-            if new_hints:
-                hinted[ticket['ts']] = new_hints[-1]['ts']
-    if not shown:
+            for m, text, author in item['hints']:
+                print(f'    > {author or "someone"}, {when(m["ts"])}: {text}')
+    if not found['shown']:
         print('No new replies.')
-    for line in lookalikes(messages):
+    for line in lookalikes(found['messages']):
         print(line)
-    print(f'{count(open_count, "ticket")} open.')
-    if '--peek' not in flags:
-        newest, kept = bound(tickets, is_closed), state['oldest_open'].get(channel, '')
-        if not show_all or not kept or (newest and float(newest) < float(kept)) or all(t['ts'] != kept for t in tickets):
-            state['oldest_open'][channel] = newest
-    remember(state)
+    print(f'{count(found["open"], "ticket")} open.')
 
 
-def talk(flags):
-    """Threads that are not tickets, started in the last WINDOW_DAYS days by a person or an app, and that hold a message by
-    a person: those with news since the last --talk, oldest first, or every one with --all, the newest. At most
-    TALK_THREADS are printed and TALK_READS read per run, each marked by where its last word came from."""
-    channel, tok = channel_id(), token()
-    state = recall()
+def answers(flags):
+    if '--json' in flags:
+        run_json('answers', lambda: answers_data(flags, True), answers_json, keep=True)
+        return
+    found = answers_data(flags)
+    answers_prose(found)
+    remember_run(found)
+
+
+def scrub(value):
+    """Every string of a JSON document through clean(), wherever it came from: the document may reach an agent too."""
+    if isinstance(value, str):
+        return clean(value)
+    if isinstance(value, list):
+        return [scrub(item) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    return value
+
+
+def document(command, doc):
+    """One JSON document of the contract, on one line and in ASCII, so no terminal can refuse a character of it."""
+    return json.dumps(scrub(dict({'version': JSON_VERSION, 'command': command}, **doc)), ensure_ascii=True, allow_nan=False)
+
+
+def stderr_note(line):
+    """A note in JSON mode: on stderr, which may be closed or broken, and never on stdout, which holds the document."""
+    try:
+        if sys.stderr is not None:
+            print(line, file=sys.stderr)
+    except Exception:
+        sys.stderr = None  # a broken pipe would fail again when the interpreter flushes it at exit, with status 120
+
+
+def run_json(command, gather, render, keep=False, never_fail=False):
+    """A reading command as one JSON document on stdout and nothing else. A stop becomes an error document and exit code
+    1, except for --list, which never fails. What was shown is remembered after the document is out, as in the prose,
+    and a note about that goes to stderr."""
+    try:
+        found = gather()
+        doc = render(found)
+    except SystemExit as stop:
+        found, doc = None, {'error': str(stop.code)}
+    except Exception as error:
+        found, doc = None, {'error': type(error).__name__}
+    try:
+        text = document(command, doc)
+    except Exception as error:  # a value JSON cannot hold: the script's own mistake, still said as a document
+        found, doc = None, {'error': type(error).__name__}
+        text = document(command, doc)
+    try:
+        print(text)
+        sys.stdout.flush()
+    except Exception:
+        if never_fail:
+            return
+        raise
+    if found is not None and keep:
+        remember_run(found, say=stderr_note)
+    if 'error' in doc and not never_fail:
+        sys.exit(1)
+
+
+def text_id(value):
+    return value if isinstance(value, str) and value else None
+
+
+def stamp(value):
+    """A timestamp as Slack shapes it, else None: what Slack sent is outsider data."""
+    return value if isinstance(value, str) and TIMESTAMP(value) else None
+
+
+def permalink(own, channel, ts):
+    """A message's address in Slack, from the workspace address auth.test gave; None when that is missing or is not a
+    plain https address, since it is printed."""
+    url = own.get('url') if own else None
+    if not (isinstance(url, str) and WORKSPACE(url) and isinstance(ts, str) and TIMESTAMP(ts)):
+        return None
+    return f'{url}archives/{channel}/p{ts.replace(".", "")}'
+
+
+def file_names(message):
+    """The names of a message's first FILES_LISTED files, each on one line and cut ('' for a file without one), and how
+    many files were left out."""
+    files = message.get('files')
+    if not isinstance(files, list):
+        return [], 0
+    names = [cut(one_line(str(f.get('name') or f.get('title') or '')), FILE_LENGTH) if isinstance(f, dict) else '' for f in files[:FILES_LISTED]]
+    return names, max(len(files) - FILES_LISTED, 0)
+
+
+def poster_json(message, people, look_up):
+    """Who posted a ticket. Its name only from what is remembered unless look_up: --list asks Slack for no name."""
+    user = text_id(message.get('user'))
+    name = (people.lookup(user) if look_up else people.names.get(user)) if user else None
+    return {'user_id': user, 'bot_id': text_id(message.get('bot_id')), 'name': None if name is None else cut(name, FIELD_LENGTH),
+            'app': bool(message.get('bot_id')), 'this_app': people.this_app(message)}
+
+
+def message_json(message, people, text, name):
+    """One reply or hint: who wrote it, whether this app did (None when Slack did not say whose token this is), the text
+    as the prose prints it, and the names of its files."""
+    names, left = file_names(message)
+    return {'ts': stamp(message.get('ts')), 'user_id': text_id(message.get('user')), 'bot_id': text_id(message.get('bot_id')),
+            'name': None if name is None else cut(name, FIELD_LENGTH), 'this_app': people.this_app(message), 'text': text,
+            'files': names, 'files_not_listed': left}
+
+
+def ticket_json(t, posted_by, seen, closed, link):
+    """One ticket, read as --list reads it."""
+    question, level, by = ticket_fields(t)
+    return {'ts': stamp(t['ts']), 'permalink': link, 'closed': closed, 'question': cut(question, QUESTION_LENGTH),
+            'urgency': None if level is None else short_level(level), 'asked_by': None if by is None else cut(by, FIELD_LENGTH),
+            'posted_by': posted_by, 'reply_count': int(thread_size(t, 0)), 'latest_reply': stamp(t.get('latest_reply')),
+            'others_replied': bool(repliers(t)), 'news': news(t, seen)}
+
+
+def sided_json(item, people):
+    message, side = item['message'], item['side']
+    return dict(message_json(message, people, item['text'], item['name']), side=side, through_app=through_app(message, side))
+
+
+def list_json(found):
+    people = People(found['tok'], found['state']['names'], found['own'])
+    return {'channel': found['channel'], 'state': found['name'] or None, 'read_from': stamp(found['since']),
+            'open': len(found['open']),
+            'tickets': [ticket_json(t, poster_json(t, people, look_up=False), found['state']['seen'], False,
+                                    permalink(people.own, found['channel'], t['ts'])) for t in found['open']],
+            'lookalikes': lookalike_count(found['messages']), 'conversation': conversation_count(found['messages'])}
+
+
+def answers_json(found):
+    people = found['people']
+    return {'channel': found['channel'], 'state': found['name'] or None, 'all': found['all'], 'peek': found['peek'],
+            'read_from': stamp(found['since']), 'open': found['open'],
+            'tickets': [dict(ticket_json(item['ticket'], item['posted_by'], found['before'], item['closed'],
+                                         permalink(people.own, found['channel'], item['ticket']['ts'])),
+                             replies=[message_json(r, people, body, author) for r, body, author in item['replies']],
+                             hints=[message_json(m, people, text, author) for m, text, author in item['hints']])
+                        for item in found['shown']],
+            'lookalikes': lookalike_count(found['messages'])}
+
+
+def talk_json(found):
+    people = found['people']
+    return {'channel': found['channel'], 'state': found['name'] or None, 'all': found['all'], 'peek': found['peek'],
+            'threads': [{'ts': stamp(b['top']['ts']), 'permalink': permalink(people.own, found['channel'], b['top']['ts']),
+                         'last_word': b['side'], 'reply_count': int(b['total']), 'may_answer_ticket': stamp(b['hint']),
+                         'first': sided_json(b['first'], people), 'replies': [sided_json(item, people) for item in b['replies']],
+                         'earlier_not_shown': b['earlier'], 'new_not_shown': b['new_hidden'], 'long_thread': bool(b['more']),
+                         'new_read': b['read']} for b in found['blocks']],
+            'older_not_shown': found['left'] if found['all'] else 0, 'not_read_yet': 0 if found['all'] else found['left'],
+            'last_word_outside_or_unknown': found['open_ended'], 'still_waiting': found['still'],
+            'left_window': len(found['gone']), 'left_window_ts': found['named']}
+
+
+def thread_json(found):
+    people = found['people']
+    return {'channel': found['channel'], 'ts': found['ts'], 'permalink': permalink(people.own, found['channel'], found['ts']),
+            'is_ticket': is_ticket(found['top']), 'reply_count': int(thread_size(found['top'], len(found['later']))),
+            'messages': [sided_json(item, people) for item in found['entries']],
+            'earlier_not_shown': len(found['later']) - len(found['listed']), 'long_thread': bool(found['more'])}
+
+
+def entry(people, message, shape):
+    """One message of --talk or --thread: the prose's "side: name", then its text through shape(). The name comes first
+    because a mention in the text shows the names looked up so far."""
+    who = people.who(message)
+    return {'message': message, 'who': who, 'side': people.side(message), 'name': people.known(message.get('user')),
+            'text': shape(people.plain(message.get('text'), look_up=False))}
+
+
+def talk_text(text):
+    return cut(one_line(text), TALK_LENGTH)
+
+
+def talk_data(flags, json_form=False):
+    """What --talk shows, and the state to remember after it, for either form. Every lookup is made here, in the order
+    the lines print."""
+    channel, tok, name = channel_id(), token(), state_name()
+    state = recall(name)
+    started = state['oldest_open'].get(channel, '')
     seen, waiting = state['seen'], state['waiting']
     show_all, keep = '--all' in flags, not ({'--all', '--peek'} & flags)
     cutoff = time.time() - WINDOW_DAYS * 86400
     messages = history(channel, tok, f'{cutoff:.6f}')
-    people = People(tok, state['names'], us(tok))
-    is_closed = closer(tok)
+    own = us(tok)
+    people = People(tok, state['names'], own)
+    is_closed = closer(tok, (lambda: own) if json_form else None)
     after = {m['ts']: t['ts'] for t in messages if is_ticket(t) and not is_closed(t) and not repliers(t) for m in hints(t, messages)}
 
     def newest(m):
@@ -944,31 +1459,56 @@ def talk(flags):
         earlier, new_hidden = 0 if more else max(total - len(later), 0), len(later) - len(listed)
         if show_all:
             earlier, new_hidden = earlier + new_hidden, 0
-        hint = f' | may answer the ticket {after[top["ts"]]}' if top['ts'] in after else ''
-        lines = [f'[last word {side}] ts {top["ts"]} | thread {total}{hint} | {when(top["ts"])} | {people.who(top)}',
-                 '  ' + cut(one_line(people.plain(top.get('text'), look_up=False)), TALK_LENGTH) + attached(top)]
-        if earlier:
-            lines.append(f'    (earlier, not shown: {replies_count(earlier)})')
-        if new_hidden:
-            lines.append(f'    (new, not shown: {replies_count(new_hidden)}. tickets.py --thread {top["ts"]} shows them.)')
-        for r in listed:
-            lines.append(f'    {when(r["ts"])} | {people.who(r)}: '
-                         f'{cut(one_line(people.plain(r.get("text"), look_up=False)), TALK_LENGTH)}{attached(r)}')
-        if more:
-            lines.append(f'    (a long thread: {len(later)} new messages were read, not all. tickets.py --thread {top["ts"]} shows more.)')
-        blocks.append((top, side, upto, lines))
+        first = entry(people, top, talk_text)
+        shown = [entry(people, r, talk_text) for r in listed]
+        blocks.append({'top': top, 'side': side, 'upto': upto, 'total': total, 'hint': after.get(top['ts']), 'first': first,
+                       'replies': shown, 'earlier': earlier, 'new_hidden': new_hidden, 'more': more, 'read': len(later)})
     if show_all:
         blocks.reverse()
     open_ended = 0
-    for top, side, upto, lines in blocks:
-        print('\n'.join(lines))
+    for block in blocks:
+        ts, side, upto = block['top']['ts'], block['side'], block['upto']
         open_ended += side in (OUTSIDE, UNKNOWN)
         if keep:
-            seen[top['ts']] = upto
+            seen[ts] = upto
             if side in (OUTSIDE, UNKNOWN):
-                waiting[top['ts']] = upto
+                waiting[ts] = upto
             else:
-                waiting.pop(top['ts'], None)
+                waiting.pop(ts, None)
+    still, gone = 0, []
+    if not show_all:
+        printed = {block['top']['ts'] for block in blocks}
+        still = sum(1 for m in threads if m['ts'] not in printed and m['ts'] in waiting and float(waiting[m['ts']]) >= float(newest(m)))
+    if keep:
+        gone = [ts for ts, last in waiting.items() if float(last) < cutoff or (TIMESTAMP(ts) and float(ts) < cutoff)]
+        for ts in gone:
+            del waiting[ts]
+    return {'channel': channel, 'name': name, 'state': state, 'started': started, 'people': people, 'all': show_all, 'peek': '--peek' in flags,
+            'blocks': blocks, 'left': left, 'open_ended': open_ended, 'still': still, 'gone': gone,
+            'named': [ts for ts in gone if TIMESTAMP(ts)][:10]}
+
+
+def talk_lines(block):
+    top, first, side = block['top'], block['first'], block['side']
+    hint = f' | may answer the ticket {block["hint"]}' if block['hint'] else ''
+    lines = [f'[last word {side}] ts {top["ts"]} | thread {block["total"]}{hint} | {when(top["ts"])} | {first["who"]}',
+             '  ' + first['text'] + attached(top)]
+    if block['earlier']:
+        lines.append(f'    (earlier, not shown: {replies_count(block["earlier"])})')
+    if block['new_hidden']:
+        lines.append(f'    (new, not shown: {replies_count(block["new_hidden"])}. tickets.py --thread {top["ts"]} shows them.)')
+    for item in block['replies']:
+        r = item['message']
+        lines.append(f'    {when(r["ts"])} | {item["who"]}: {item["text"]}{attached(r)}')
+    if block['more']:
+        lines.append(f'    (a long thread: {block["read"]} new messages were read, not all. tickets.py --thread {top["ts"]} shows more.)')
+    return lines
+
+
+def talk_prose(found):
+    blocks, left, show_all = found['blocks'], found['left'], found['all']
+    for block in blocks:
+        print('\n'.join(talk_lines(block)))
     if not blocks:
         print(f'No conversation in the last {WINDOW_DAYS} days.' if show_all else 'No new conversation.')
     if left and show_all:
@@ -976,50 +1516,75 @@ def talk(flags):
     elif left:
         print(f'Not read yet: {count(left, "more thread")} that may have news. They are read at the next checks, oldest first.')
     if blocks:
-        print(f'Last word outside or unknown: {open_ended} of {count(len(blocks), "thread")} shown.')
-    if not show_all:
-        printed = {top['ts'] for top, _, _, _ in blocks}
-        still = sum(1 for m in threads if m['ts'] not in printed and m['ts'] in waiting and float(waiting[m['ts']]) >= float(newest(m)))
-        if still:
-            print(f'Shown before, last word still outside or unknown: {count(still, "thread")}. tickets.py --talk --all shows them again.')
-    if keep:
-        gone = [ts for ts, last in waiting.items() if float(last) < cutoff or (TIMESTAMP(ts) and float(ts) < cutoff)]
-        for ts in gone:
-            del waiting[ts]
-        if gone:
-            named = [ts for ts in gone if TIMESTAMP(ts)][:10]
-            print(f'Older than two weeks now, last word still outside or unknown: {count(len(gone), "thread")}. tickets.py --thread <ts> reads one.'
-                  + (f' Their ts: {" ".join(named)}' if named else ''))
-    remember(state)
+        print(f'Last word outside or unknown: {found["open_ended"]} of {count(len(blocks), "thread")} shown.')
+    if found['still']:
+        print(f'Shown before, last word still outside or unknown: {count(found["still"], "thread")}. tickets.py --talk --all shows them again.')
+    if found['gone']:
+        named = found['named']
+        print(f'Older than two weeks now, last word still outside or unknown: {count(len(found["gone"]), "thread")}. tickets.py --thread <ts> reads one.'
+              + (f' Their ts: {" ".join(named)}' if named else ''))
 
 
-def show_thread(ts):
+def talk(flags):
+    """Threads that are not tickets, started in the last WINDOW_DAYS days by a person or an app, and that hold a message by
+    a person: those with news since the last --talk, oldest first, or every one with --all, the newest. At most
+    TALK_THREADS are printed and TALK_READS read per run, each marked by where its last word came from."""
+    if '--json' in flags:
+        run_json('talk', lambda: talk_data(flags, True), talk_json, keep=True)
+        return
+    found = talk_data(flags)
+    talk_prose(found)
+    remember_run(found)
+
+
+def thread_data(ts):
     """One thread, bounded: its first message and its last THREAD_REPLIES replies, each cut to THREAD_LENGTH."""
     if not TIMESTAMP(ts):
         sys.exit("Not read: the argument is a top-level message's timestamp, as printed by --talk (like 1700000000.000100).")
-    channel, tok = channel_id(), token()
+    channel, tok, name = channel_id(), token(), state_name()
     top, why = top_level_at(ts, tok, channel)
     if not top:
         sys.exit(f'Not read: {why}')
-    people = People(tok, recall()['names'], us(tok))
+    people = People(tok, recall(name)['names'], us(tok))
     thread, more = read_thread(channel, tok, ts, THREAD_PAGES)
     later = [r for r in thread if r.get('ts') != ts]
     listed = later[-THREAD_REPLIES:]
-    print(f'Thread {ts} in {channel}, {"a ticket" if is_ticket(top) else "not a ticket"}, '
-          f'{replies_count(thread_size(top, len(later)))}:')
-    for number, message in enumerate([top] + listed):
+    entries = [entry(people, m, lambda text: cut(text, THREAD_LENGTH)) for m in [top] + listed]
+    return {'channel': channel, 'ts': ts, 'top': top, 'people': people, 'later': later, 'listed': listed,
+            'entries': entries, 'more': more}
+
+
+def thread_prose(found):
+    later, listed = found['later'], found['listed']
+    print(f'Thread {found["ts"]} in {found["channel"]}, {"a ticket" if is_ticket(found["top"]) else "not a ticket"}, '
+          f'{replies_count(thread_size(found["top"], len(later)))}:')
+    for number, item in enumerate(found['entries']):
+        message = item['message']
         if number == 1 and len(later) > len(listed):
             print(f'  (earlier, not shown: {replies_count(len(later) - len(listed))})')
-        print(f'  {when(message["ts"])} | {people.who(message)}{attached(message)}')
-        print('\n'.join('    ' + line for line in cut(people.plain(message.get('text'), look_up=False), THREAD_LENGTH).split('\n')))
-    if more:
+        print(f'  {when(message["ts"])} | {item["who"]}{attached(message)}')
+        print('\n'.join('    ' + line for line in item['text'].split('\n')))
+    if found['more']:
         print(f'(A long thread: only its first {THREAD_PAGES * 200} messages were read, so the newest are not shown.)')
+
+
+def show_thread(ts, json_form=False):
+    if json_form:
+        run_json('thread', lambda: thread_data(ts), thread_json)
+        return
+    thread_prose(thread_data(ts))
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     flags = {a for a in sys.argv[1:] if a.startswith('--')}
-    if any(flag not in FLAGS and not flag.startswith('--channel=') for flag in flags):
+    if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=')) for flag in flags):
+        sys.exit(__doc__)
+    if len(flags & {'--reply', '--close', '--reopen'}) > 1:  # one command per call: --reopen beside --close would close
+        sys.exit(__doc__)
+    command = next((flag for flag in ORDER if flag in flags), None)
+    if (('--json' in flags and command not in ('--list', '--answers', '--talk', '--thread'))
+            or (any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'))):
         sys.exit(__doc__)
     if '--setup' in flags:
         setup()
@@ -1032,7 +1597,7 @@ def main():
         who = call('auth.test', token())
         print(f'Posting as {who.get("user")} in {who.get("team")}' + (' (a bot)' if who.get('bot_id') else ' (a person)'))
     elif '--list' in flags:
-        listing()
+        listing('--json' in flags)
     elif '--answers' in flags:
         answers(flags)
     elif '--talk' in flags:
@@ -1040,7 +1605,7 @@ def main():
     elif '--thread' in flags:
         if len(args) != 1:
             sys.exit(__doc__)
-        show_thread(args[0])
+        show_thread(args[0], '--json' in flags)
     elif '--reply' in flags:
         if len(args) != 2:
             sys.exit(__doc__)
@@ -1049,6 +1614,10 @@ def main():
         if len(args) != 1:
             sys.exit(__doc__)
         close(args[0])
+    elif '--reopen' in flags:
+        if len(args) != 1:
+            sys.exit(__doc__)
+        reopen(args[0])
     elif len(args) == 1:
         post(args[0], flags)
     else:

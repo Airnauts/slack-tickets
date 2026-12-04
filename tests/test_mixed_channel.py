@@ -122,6 +122,21 @@ class HintTests(SlackTestCase):
         self.assertIn('Yes, Friday is fine.', self.answers('--all'))
         self.assertEqual(self.state()['hinted'], {T1: CHAT})
 
+    def test_hint_names_are_looked_up_after_the_tickets_replies(self):
+        answer = '1700001600.000100'
+        self.chat = [said(CHAT, ANN, 'Yes, Friday is fine.'),
+                     ticket(T2, top('Next?'), reply_count=2, reply_users=[BOT, BEN], latest_reply=answer)]
+        self.show()
+        threads = {T1: [ticket(T1), {'ts': FIRST_REPLY, 'user': BOT, 'text': '*Details*\nWhat led to this.'}],
+                   T2: [ticket(T2, top('Next?')), {'ts': '1700001500.000100', 'user': BOT, 'text': '*Details*\nWhy.'},
+                        {'ts': answer, 'user': BEN, 'text': 'An answer'}]}
+        self.slack.respond('conversations.replies', lambda ts, **payload: {'ok': True, 'messages': threads[ts]})
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'real_name': user}})
+        self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'conversations.replies', 'users.info',
+                                                'conversations.replies', 'users.info'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [ANN, BEN])
+
     def test_a_mention_in_a_hint_is_not_looked_up(self):
         self.chat = [said(CHAT, ANN, '<@U0000000009> knows')]
         self.show()
