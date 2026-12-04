@@ -23,8 +23,13 @@ TWICE = 'it holds a part twice that a PNG holds once'
 MANY = 'it has too many parts'
 PATH = 'its path is empty or holds a control character'
 KIND = 'only a .png, .jpg or .jpeg file can be attached'
+WRONG_CODE = ('Not posted: --code= is not the post code of what would be posted now: the text, the image or what is already posted '
+              'changed since that dry run. Run the dry run again.')
+PHYS = b'\x00\x00\x0b\x13\x00\x00\x0b\x13\x01'
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
-          'Export it upright, or as a PNG, and attach that')
+          'Export it upright and attach that')
+UNREADABLE = ('its Exif data cannot be read, so it is not known whether it is stored turned. '
+              'Export it again without Exif and attach that')
 
 
 def chunk(name, data=b''):
@@ -45,14 +50,14 @@ class ImageBytes:
     ADOBE = seg(0xEE, b'Adobe\x00\x64\x00\x00\x00\x00\x01')
 
     @staticmethod
-    def png(width=1, height=1, color=0, extra=(), late=(), after=b'', idat=None):
-        ihdr = chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, color, 0, 0, 0))
+    def png(width=1, height=1, color=0, extra=(), late=(), after=b'', idat=None, depth=8):
+        ihdr = chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0))
         idat = chunk(b'IDAT', ImageBytes.IDAT_DATA) if idat is None else idat
         return SIGNATURE + ihdr + b''.join(extra) + idat + b''.join(late) + PNG_END + after, ihdr, idat
 
     @staticmethod
-    def sof(width=1, height=1, marker=0xC0):
-        return seg(marker, struct.pack('>BHHB', 8, height, width, 1) + b'\x01\x11\x00')
+    def sof(width=1, height=1, marker=0xC0, components=1):
+        return seg(marker, struct.pack('>BHHB', 8, height, width, components) + b'\x01\x11\x00' * components)
 
     @staticmethod
     def jpeg(extra=b'', scan=None, after=b'', frame=None, middle=b''):
@@ -62,15 +67,20 @@ class ImageBytes:
                 + b'\xff\xd9' + after)
 
     @staticmethod
-    def exif(orientation=1, order='<', secret=b'TOPSECRET-GPS'):
-        """An Exif APP1 segment: a description naming the secret, and the orientation (None leaves the tag out)."""
+    def tiff(orientation=1, order='<', secret=b'TOPSECRET-GPS'):
+        """An Exif TIFF block: a description naming the secret, and the orientation (None leaves the tag out)."""
         entries = 1 + (orientation is not None)
         tail = 8 + 2 + 12 * entries + 4
         body = struct.pack(order + 'HHII', 0x010e, 2, len(secret) + 1, tail)
         if orientation is not None:
             body += struct.pack(order + 'HHIHH', 0x0112, 3, 1, orientation, 0)
-        tiff = (b'II' if order == '<' else b'MM') + struct.pack(order + 'HIH', 42, 8, entries) + body + struct.pack(order + 'I', 0)
-        return seg(0xE1, b'Exif\x00\x00' + tiff + secret + b'\x00')
+        return ((b'II' if order == '<' else b'MM') + struct.pack(order + 'HIH', 42, 8, entries) + body + struct.pack(order + 'I', 0)
+                + secret + b'\x00')
+
+    @staticmethod
+    def exif(orientation=1, order='<', secret=b'TOPSECRET-GPS'):
+        """An Exif APP1 segment holding ImageBytes.tiff()."""
+        return seg(0xE1, b'Exif\x00\x00' + ImageBytes.tiff(orientation, order, secret))
 
 
 class AttachTestCase(SlackTestCase):
@@ -362,15 +372,14 @@ class PngTests(AttachTestCase):
 
     def test_the_output_keeps_only_the_parts_that_draw_the_picture(self):
         extra = [chunk(b'tEXt', b'Comment\x00TOPSECRET'), chunk(b'iTXt', b'XML:com.adobe.xmp\x00\x00\x00\x00\x00TOPSECRET'),
-                 chunk(b'zTXt', b'k\x00\x00' + zlib.compress(b'TOPSECRET')), chunk(b'eXIf', b'MM\x00*TOPSECRET'),
+                 chunk(b'zTXt', b'k\x00\x00' + zlib.compress(b'TOPSECRET')), chunk(b'eXIf', ImageBytes.tiff(1, '>')),
                  chunk(b'tIME', b'\x07\xe8\x01\x01\x00\x00\x00'), chunk(b'iCCP', b'name\x00\x00' + zlib.compress(b'TOPSECRET')),
-                 chunk(b'pHYs', b'\x00\x00\x0b\x13\x00\x00\x0b\x13\x01'), chunk(b'prVt', b'TOPSECRET'),
-                 chunk(b'gAMA', b'\x00\x00\xb1\x8f')]
+                 chunk(b'pHYs', PHYS), chunk(b'prVt', b'TOPSECRET'), chunk(b'gAMA', b'\x00\x00\xb1\x8f')]
         data, ihdr, idat = ImageBytes.png(extra=extra, after=b'TRAILING')
         image = self.tickets.load_image(self.save('shot.png', data))
-        self.assertEqual(image['data'], SIGNATURE + ihdr + chunk(b'gAMA', b'\x00\x00\xb1\x8f') + idat + PNG_END)
+        self.assertEqual(image['data'], SIGNATURE + ihdr + chunk(b'pHYs', PHYS) + chunk(b'gAMA', b'\x00\x00\xb1\x8f') + idat + PNG_END)
         self.assertNotIn(b'TOPSECRET', image['data'])
-        self.assertEqual(image['removed'], 'tEXt 1, iTXt 1, zTXt 1, eXIf 1, tIME 1, iCCP 1, pHYs 1, other 1, 8 bytes after its end')
+        self.assertEqual(image['removed'], 'tEXt 1, iTXt 1, zTXt 1, eXIf 1, tIME 1, iCCP 1, other 1, 8 bytes after its end')
         self.assertEqual((image['kind'], image['name'], image['read'], image['sha256']),
                          ('PNG', 'image-1.png', len(data), hashlib.sha256(image['data']).hexdigest()))
 
@@ -421,16 +430,46 @@ class PngTests(AttachTestCase):
             'an-end-part-with-data': (SIGNATURE + ihdr + idat + chunk(b'IEND', b'TOPSECRET'), 'it holds a part twice that a PNG holds once'),
             'a-gamma-part-that-carries-more': (ImageBytes.png(extra=[chunk(b'gAMA', b'\x00' * 100)])[0],
                                                 'a part is longer than a PNG allows'),
+            'a-pixel-size-part-too-short': (ImageBytes.png(extra=[chunk(b'pHYs', PHYS[:8])])[0], 'a part is not the size a PNG gives it'),
+            'a-pixel-size-part-too-long': (ImageBytes.png(extra=[chunk(b'pHYs', PHYS + b'x')])[0], 'a part is not the size a PNG gives it'),
+            'a-pixel-size-part-after-the-picture-data': (ImageBytes.png(late=[chunk(b'pHYs', PHYS)])[0], 'its parts are out of order'),
         }
         for name, (data, reason) in cases.items():
             self.bad_data(name, data, reason)
 
     def test_a_png_holds_each_optional_part_at_most_once(self):
-        bodies = {b'tRNS': b'\x00', b'gAMA': b'\x00\x00\xb1\x8f', b'cHRM': b'\x00' * 32, b'sRGB': b'\x00', b'PLTE': b'\x00\x00\x00'}
+        bodies = {b'tRNS': b'\x00', b'gAMA': b'\x00\x00\xb1\x8f', b'cHRM': b'\x00' * 32, b'sRGB': b'\x00', b'PLTE': b'\x00\x00\x00',
+                  b'pHYs': PHYS}
         for name, body in bodies.items():
             self.bad_data(f'twice-{name.decode()}', ImageBytes.png(extra=[chunk(name, body)] * 2)[0], TWICE)
         self.bad_data('a-thousand', ImageBytes.png(extra=[chunk(b'tRNS', b'\x00')] * 1000)[0], TWICE)
         self.accepted(self.save('each-once.png', ImageBytes.png(extra=[chunk(name, body) for name, body in bodies.items() if name != b'PLTE'])[0]))
+
+    def test_the_pixel_density_is_kept_so_a_retina_screenshot_opens_at_its_own_size(self):
+        data, ihdr, idat = ImageBytes.png(extra=[chunk(b'pHYs', PHYS)])
+        image = self.tickets.load_image(self.save('shot.png', data))
+        self.assertEqual((image['data'], image['removed']), (data, 'nothing'))
+
+    def test_the_bit_depth_must_be_one_the_colour_type_allows(self):
+        allowed = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+        palette = [chunk(b'PLTE', b'\x00\x00\x00\xff\xff\xff')]
+        for color, depths in allowed.items():
+            for depth in range(33):
+                with self.subTest(color=color, depth=depth):
+                    path = self.save('depth.png', ImageBytes.png(color=color, depth=depth, extra=palette if color == 3 else ())[0])
+                    found = self.tickets.load_image(path)
+                    if depth in depths:
+                        self.assertIsInstance(found, dict)
+                    else:
+                        self.assertEqual(found, 'it is not a whole PNG (its header is not one a PNG can have)')
+
+    def test_compression_filter_and_interlace_must_be_values_a_png_can_have(self):
+        idat = chunk(b'IDAT', ImageBytes.IDAT_DATA)
+        for why, tail in (('compression 1', (1, 0, 0)), ('filter 1', (0, 1, 0)), ('interlace 2', (0, 0, 2))):
+            with self.subTest(why=why):
+                header = chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 0, *tail))
+                found = self.tickets.load_image(self.save('shot.png', SIGNATURE + header + idat + PNG_END))
+                self.assertEqual(found, 'it is not a whole PNG (its header is not one a PNG can have)')
 
     def test_a_png_of_a_hundred_thousand_tiny_parts_is_refused_not_read(self):
         data, ihdr, idat = ImageBytes.png(extra=[chunk(b'tEXt', b'a\x00')] * 100_000)
@@ -502,6 +541,14 @@ class JpegTests(AttachTestCase):
             'scan-before-the-frame-header': (b'\xff\xd8' + ImageBytes.DQT + ImageBytes.SOS + sof + b'\xff\xd9',
                                              'it does not have one frame header before its picture data'),
             'a-short-frame-header': (ImageBytes.jpeg(frame=seg(0xC0, b'\x08\x00\x01')), 'it does not have one frame header before its picture data'),
+            'a-frame-header-with-a-byte-too-many': (ImageBytes.jpeg(frame=seg(0xC0, struct.pack('>BHHB', 8, 1, 1, 1) + b'\x01\x11\x00x')),
+                                                   'it does not have one frame header before its picture data'),
+            'a-frame-header-with-no-components': (ImageBytes.jpeg(frame=ImageBytes.sof(components=0)),
+                                                  'it does not have one frame header before its picture data'),
+            'a-frame-header-with-five-components': (ImageBytes.jpeg(frame=ImageBytes.sof(components=5)),
+                                                    'it does not have one frame header before its picture data'),
+            'a-component-count-the-length-does-not-match': (ImageBytes.jpeg(frame=seg(0xC0, struct.pack('>BHHB', 8, 1, 1, 2) + b'\x01\x11\x00')),
+                                                            'it does not have one frame header before its picture data'),
             'a-frame-of-no-height': (ImageBytes.jpeg(frame=ImageBytes.sof(height=0)), 'its frame header gives no size'),
             'a-frame-of-no-width': (ImageBytes.jpeg(frame=ImageBytes.sof(width=0)), 'its frame header gives no size'),
             'a-length-past-the-end': (b'\xff\xd8\xff\xe1\xff\xff' + b'x' * 10, 'a part runs past the end of the file'),
@@ -514,6 +561,12 @@ class JpegTests(AttachTestCase):
         }
         for name, (data, reason) in cases.items():
             self.bad_data(name, data, reason, kind='JPEG')
+
+    def test_a_frame_header_of_one_to_four_components_passes(self):
+        for components in (1, 3, 4):
+            with self.subTest(components=components):
+                data = ImageBytes.jpeg(frame=ImageBytes.sof(components=components))
+                self.assertEqual(self.tickets.load_image(self.save('shot.jpg', data))['removed'], 'nothing')
 
     def test_a_jpeg_holds_at_most_64_table_parts(self):
         tables = {'DQT': seg(0xDB, b'\x00' + bytes([1] * 64)), 'DAC': seg(0xCC, b'\x00\x00'), 'DHT': ImageBytes.DHT_DC}
@@ -547,7 +600,7 @@ class OrientationTests(AttachTestCase):
     def test_a_second_exif_part_that_turns_the_photo_is_refused(self):
         self.refused(self.jpeg_with(ImageBytes.exif(1) + ImageBytes.exif(6)), TURNED)
 
-    def test_an_exif_part_that_cannot_be_read_is_refused_in_the_same_words(self):
+    def test_an_exif_part_that_cannot_be_read_is_refused_in_its_own_words(self):
         good = ImageBytes.exif(1)
         tiff = good[4 + 6:]
 
@@ -567,16 +620,46 @@ class OrientationTests(AttachTestCase):
         }
         for why, segment in cases.items():
             with self.subTest(why=why):
-                self.refused(self.jpeg_with(segment), TURNED)
+                self.refused(self.jpeg_with(segment), UNREADABLE)
 
-    def test_a_png_is_not_asked_about_its_orientation(self):
-        self.accepted(self.save('shot.png', ImageBytes.png(extra=[chunk(b'eXIf', b'II*\x00\x08\x00\x00\x00')])[0]))
+    def png_with(self, block, name='photo.png'):
+        return self.save(name, ImageBytes.png(extra=[chunk(b'eXIf', block)])[0])
+
+    def test_a_png_stored_turned_is_refused_whatever_the_turn(self):
+        for orientation in (2, 3, 4, 5, 6, 7, 8, 0, 9, 65535):
+            for order in ('<', '>'):
+                with self.subTest(orientation=orientation, order=order):
+                    self.refused(self.png_with(ImageBytes.tiff(orientation, order)), TURNED)
+
+    def test_an_upright_png_and_one_without_an_orientation_pass_and_lose_their_exif(self):
+        for why, block in (('orientation 1', ImageBytes.tiff(1)), ('orientation 1, big-endian', ImageBytes.tiff(1, '>')),
+                           ('no orientation tag', ImageBytes.tiff(None))):
+            with self.subTest(why=why):
+                path = self.png_with(block)
+                self.accepted(path)
+                image = self.tickets.load_image(path)
+                self.assertEqual(image['removed'], 'eXIf 1')
+                self.assertNotIn(b'TOPSECRET', image['data'])
+
+    def test_a_second_exif_chunk_that_turns_the_png_is_refused(self):
+        data = ImageBytes.png(extra=[chunk(b'eXIf', ImageBytes.tiff(1))], late=[chunk(b'eXIf', ImageBytes.tiff(6))])[0]
+        self.refused(self.save('photo.png', data), TURNED)
+
+    def test_a_png_exif_chunk_that_cannot_be_read_is_refused_in_its_own_words(self):
+        tiff = ImageBytes.tiff(1)
+        for why, block in (('nothing', b''), ('a short block', b'II*\x00'), ('a byte order that is neither', b'XX' + tiff[2:]),
+                           ('a wrong magic number', tiff[:2] + b'\x2b\x00' + tiff[4:]), ('a directory at offset 0', tiff[:4] + b'\x00' * 4 + tiff[8:]),
+                           ('cut inside the entries', tiff[:20]), ('the orientation not a short', tiff.replace(b'\x12\x01\x03\x00', b'\x12\x01\x04\x00'))):
+            with self.subTest(why=why):
+                self.refused(self.png_with(block), UNREADABLE)
 
     def test_the_turned_photo_is_refused_in_a_batch_too(self):
-        path = self.jpeg_with(ImageBytes.exif(6))
-        batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
-        self.assertEqual(self.run_main(batch).code, f'Not posted:\n  a: {path}: {TURNED}')
-        self.assertEqual(self.slack.calls, [])
+        for path, reason in ((self.jpeg_with(ImageBytes.exif(6)), TURNED), (self.png_with(ImageBytes.tiff(6)), TURNED),
+                             (self.jpeg_with(seg(0xE1, b'Exif\x00\x00II*\x00'), 'bad.jpg'), UNREADABLE)):
+            with self.subTest(path=path):
+                batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
+                self.assertEqual(self.run_main(batch).code, f'Not posted:\n  a: {path}: {reason}')
+                self.assertEqual(self.slack.calls, [])
 
 
 class NeverRaisesTests(TicketsTestCase):
@@ -727,6 +810,20 @@ class DryRunTests(AttachTestCase):
         out = self.run_main(self.batch(folder='work', attach=real)).out
         self.assertIn(f'\nFile: {real}\n', out)
 
+    def test_a_leading_tilde_is_the_home_folder_for_a_reply_and_for_a_batch(self):
+        home = self.outside()
+        os.environ['HOME'] = home
+        real = self.save_in(home, 'pics/shot.png', ImageBytes.png()[0])
+        self.ready()
+        self.assertEqual(self.facts(self.attach('~/pics/shot.png').out)[0], f'File: ~/pics/shot.png (the file is {real})')
+        self.refused('~/pics/missing.png', 'there is no such file')
+        out = self.run_main(self.batch(attach='~/pics/shot.png')).out
+        self.assertIn(f'\nFile: ~/pics/shot.png (the file is {real})\n', out)
+        self.assertEqual(self.code_of(out), self.code_of(self.run_main(self.batch(attach=real)).out))
+        missing = self.run_main(self.batch(attach='~/pics/missing.png'), '--post', '--code=' + '0' * 16)
+        self.assertEqual(missing.code, 'Not posted:\n  a: ~/pics/missing.png: there is no such file')
+        self.assertEqual(self.slack.made('files.getUploadURLExternal'), [])
+
     def test_the_dry_run_marks_what_is_posted_and_what_is_left(self):
         path = self.save('shot.png', ImageBytes.png()[0])
         batch = self.batch(attach=path)
@@ -809,8 +906,7 @@ class PostCodeTests(AttachTestCase):
         code, path = self.dry()
         self.slack.calls.clear()
         result = self.attach(path, '--post', '--code=' + '0' * 16)
-        self.assertEqual(result.code, 'Not posted: --code= is not the post code of this reply: the text or the image changed since that dry run. '
-                                       'Run the dry run again and show it.')
+        self.assertEqual(result.code, WRONG_CODE)
         self.assertNotIn(code, result.code + result.out)
         self.assertEqual(self.slack.calls, [])
 
@@ -821,8 +917,7 @@ class PostCodeTests(AttachTestCase):
         missing = self.run_main(batch, '--post')
         self.assertEqual(missing.code, 'Not posted: this batch carries an image, so --post needs --code=<code>, the post code its dry run printed.')
         wrong = self.run_main(batch, '--post', '--code=' + '0' * 16)
-        self.assertEqual(wrong.code, 'Not posted: --code= is not the post code of this batch: the text or the image changed since that dry run. '
-                                     'Run the dry run again and show it.')
+        self.assertEqual(wrong.code, WRONG_CODE)
         self.assertNotIn(code, wrong.code)
         self.assertEqual(self.slack.calls, [])
         self.assertEqual(self.upload.sent, [])

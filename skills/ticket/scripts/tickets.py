@@ -108,8 +108,9 @@ EMOJI_GLUE = {0xfe0e: None, 0xfe0f: None, 0x200d: None}  # what an emoji in a re
 INVISIBLE = re.compile('[\u3164\u115f\u1160\u2800\u034f]').search  # draw nothing, and no category rule catches them
 TIMESTAMP = re.compile(r'[0-9]{10}\.[0-9]{6}').fullmatch
 CHANNEL_ID = re.compile(r'[CG][A-Z0-9]{6,}').fullmatch
-# A work item: a repository's issue or pull request (app#12), or an issue key (ENG-1405). ASCII only, never a path or a URL.
-ROUTE = r'(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}#[1-9][0-9]{0,6}|[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6})'
+# A work item: a repository's issue or pull request (app#12, .github#3), or an issue key (ENG-1405, MY_PROJ-12). ASCII only,
+# never a path or a URL: a repository name starts with anything but a hyphen and holds a letter or a digit.
+ROUTE = r'(?:(?=[._-]*[A-Za-z0-9])[A-Za-z0-9._][A-Za-z0-9._-]{0,63}#[1-9][0-9]{0,6}|[A-Z][A-Z0-9_]{1,9}-[1-9][0-9]{0,6})'
 IS_ROUTE = re.compile(ROUTE).fullmatch
 ROUTE_LINE = re.compile(r'(?:\*Tracked in:\*|Tracked in:) (' + ROUTE + ')').fullmatch
 IMAGE_LIMIT = 10_000_000
@@ -118,18 +119,22 @@ DOT_REFUSAL = 'it is in a folder, or has a name, that starts with a dot'
 IMAGE_PARTS = 100_000  # parts (chunks or segments) an image may hold
 IMAGE_KINDS = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG'}
 IMAGE_NAMES = {'PNG': 'image-1.png', 'JPEG': 'image-1.jpg'}
+OWN_IMAGES = tuple(IMAGE_NAMES.values())
 PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 PNG_END = b'\x00\x00\x00\x00IEND\xaeB`\x82'
-# Kept: what shows the picture as drawn. Text, dates, EXIF, colour profiles (which can name a device) and the rest go.
-PNG_KEPT = frozenset((b'IHDR', b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB', b'IDAT', b'IEND'))
-PNG_BEFORE_DATA = frozenset((b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB'))
-PNG_NAMED = frozenset((b'tEXt', b'zTXt', b'iTXt', b'eXIf', b'tIME', b'iCCP', b'pHYs'))  # named when removed; others are "other"
+# Kept: what shows the picture as drawn, at its size. Text, dates, EXIF, colour profiles (which can name a device) and the rest go.
+PNG_KEPT = frozenset((b'IHDR', b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB', b'pHYs', b'IDAT', b'IEND'))
+PNG_BEFORE_DATA = frozenset((b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB', b'pHYs'))
+PNG_NAMED = frozenset((b'tEXt', b'zTXt', b'iTXt', b'eXIf', b'tIME', b'iCCP'))  # named when removed; others are "other"
 PNG_LIMITS = {b'PLTE': 768, b'tRNS': 256, b'gAMA': 4, b'cHRM': 32, b'sRGB': 1}  # bytes of data a kept part may carry
+PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}  # bit depths each colour type allows
 JPEG_FRAMES = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC9, 0xCA, 0xCB))  # baseline, extended, progressive, lossless; not hierarchical
 JPEG_TABLES, JPEG_TABLE_LIMIT = frozenset((0xDB, 0xC4, 0xCC)), 64  # quantization, Huffman and arithmetic-conditioning tables
 JPEG_KEPT = JPEG_FRAMES | {0xC4, 0xCC, 0xDA, 0xDB, 0xDD}  # Huffman and arithmetic tables, a scan, quantization tables, restarts
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
-          'Export it upright, or as a PNG, and attach that')
+          'Export it upright and attach that')
+UNREADABLE = ('its Exif data cannot be read, so it is not known whether it is stored turned. '
+              'Export it again without Exif and attach that')
 CODE = re.compile(r'[0-9a-f]{16}').fullmatch
 NOTHING_POSTED = 'This run posted nothing.'
 FILE_ID = re.compile(r'F[A-Z0-9]{6,31}').fullmatch
@@ -571,7 +576,11 @@ def remember_run(found, say=print):
 
 
 class Turned(ValueError):
-    """A JPEG whose Exif says it is stored turned, or whose Exif cannot be read to say it is not."""
+    """An image whose Exif says it is stored turned."""
+
+
+class Unreadable(ValueError):
+    """An image whose Exif cannot be read to say whether it is stored turned."""
 
 
 def checkout_top():
@@ -615,8 +624,9 @@ def odd_path(path):
 def load_image(path):
     """One PNG or JPEG named for a post, read once through one descriptor and stripped of all it carries besides its
     picture. The image as a dict, or a str that says why it is refused. Reads only a plain file of one name and at most
-    IMAGE_LIMIT bytes, reached through no link and by no path with a dot part (see dotted()); a JPEG stored turned is
-    refused."""
+    IMAGE_LIMIT bytes, reached through no link and by no path with a dot part (see dotted()); an image stored turned is
+    refused. A leading ~ is the home folder."""
+    path = os.path.expanduser(path)
     if odd_path(path):
         return PATH_REFUSAL
     kind = IMAGE_KINDS.get(os.path.splitext(path)[1].lower())
@@ -648,6 +658,8 @@ def load_image(path):
         sent, width, height, removed, after = strip_image(kind, data)
     except Turned:
         return TURNED
+    except Unreadable:
+        return UNREADABLE
     except ValueError as error:  # the parsers' own fixed words, never the file's
         return f'it is not a whole {kind} ({error})'
     counted = {}
@@ -690,7 +702,8 @@ def strip_png(data):
     if names[0] != b'IHDR' or len(head) != 25:
         raise ValueError('it does not begin with its header')
     width, height = int.from_bytes(head[8:12], 'big'), int.from_bytes(head[12:16], 'big')
-    if not (0 < width < 2 ** 31 and 0 < height < 2 ** 31) or head[17] not in (0, 2, 3, 4, 6) or head[18:20] != b'\x00\x00' or head[20] > 1:
+    if (not (0 < width < 2 ** 31 and 0 < height < 2 ** 31) or head[16] not in PNG_DEPTHS.get(head[17], ()) or head[18:20] != b'\x00\x00'
+            or head[20] > 1):
         raise ValueError('its header is not one a PNG can have')
     if any(names.count(name) > 1 for name in (b'IHDR', b'IEND') + tuple(PNG_BEFORE_DATA)) or parts[-1][1] != PNG_END:
         raise ValueError('it holds a part twice that a PNG holds once')
@@ -698,6 +711,10 @@ def strip_png(data):
         raise ValueError('it holds a part this script does not know and that is needed to show it')
     if any(len(part) - 12 > PNG_LIMITS.get(name, len(part)) for name, part in parts):
         raise ValueError('a part is longer than a PNG allows')
+    if any(len(part) != 21 for name, part in parts if name == b'pHYs'):
+        raise ValueError('a part is not the size a PNG gives it')
+    if any(name == b'eXIf' and exif_orientation(part[8:-4]) != 1 for name, part in parts):
+        raise Turned()
     kept = [(name, part) for name, part in parts if name in PNG_KEPT]
     order = [name for name, _ in kept]
     if b'IDAT' not in order or (head[17] == 3 and b'PLTE' not in order):
@@ -758,33 +775,34 @@ def adobe(marker, part):
 
 
 def exif_orientation(tiff):
-    """The Orientation in the first directory of an Exif part's TIFF block, 1 when it names none. Turned on any doubt."""
+    """The Orientation in the first directory of an Exif part's TIFF block, 1 when it names none. Unreadable on any doubt."""
     order = {b'II': 'little', b'MM': 'big'}.get(tiff[:2])
     if not order or int.from_bytes(tiff[2:4], order) != 42:
-        raise Turned()
+        raise Unreadable()
     start = int.from_bytes(tiff[4:8], order)
     entries = int.from_bytes(tiff[start:start + 2], order)
     if start < 8 or len(tiff) < start + 2 + 12 * entries:
-        raise Turned()
+        raise Unreadable()
     for at in range(start + 2, start + 2 + 12 * entries, 12):
         if int.from_bytes(tiff[at:at + 2], order) == 0x0112:
             if int.from_bytes(tiff[at + 2:at + 4], order) != 3 or int.from_bytes(tiff[at + 4:at + 8], order) != 1:
-                raise Turned()
+                raise Unreadable()
             return int.from_bytes(tiff[at + 8:at + 10], order)
     return 1
 
 
 def strip_jpeg(data):
     """The parts of a JPEG that draw it, where the output starts, its size, and the names of the parts removed. Turned when
-    its Exif says it is stored turned: without Exif it would show sideways."""
+    its Exif says it is stored turned: without Exif it would show sideways. Unreadable when its Exif cannot say."""
     parts, after = jpeg_parts(data)
     markers = [marker for marker, _ in parts]
     if sum(marker in JPEG_TABLES for marker in markers) > JPEG_TABLE_LIMIT:
         raise ValueError('it has too many parts')
     frames = [at for at, marker in enumerate(markers) if marker in JPEG_FRAMES]
-    if len(frames) != 1 or 0xDA not in markers or markers.index(0xDA) < frames[0] or len(parts[frames[0]][1]) < 10:
+    frame = parts[frames[0]][1] if frames else b''
+    if (len(frames) != 1 or 0xDA not in markers or markers.index(0xDA) < frames[0] or len(frame) < 10 or not 1 <= frame[9] <= 4
+            or int.from_bytes(frame[2:4], 'big') != 8 + 3 * frame[9]):
         raise ValueError('it does not have one frame header before its picture data')
-    frame = parts[frames[0]][1]
     height, width = int.from_bytes(frame[5:7], 'big'), int.from_bytes(frame[7:9], 'big')
     if not (width and height):
         raise ValueError('its frame header gives no size')
@@ -830,8 +848,8 @@ def check_code(flags, code, what):
     if '--post' in flags and given is None:
         sys.exit(f'Not posted: this {what} carries an image, so --post needs --code=<code>, the post code its dry run printed.')
     if '--post' in flags and given != code:  # the new code is never printed: a changed post needs a new dry run, shown
-        sys.exit(f'Not posted: --code= is not the post code of this {what}: the text or the image changed since that dry run. '
-                 'Run the dry run again and show it.')
+        sys.exit('Not posted: --code= is not the post code of what would be posted now: the text, the image or what is already posted '
+                 'changed since that dry run. Run the dry run again.')
 
 
 def refusal(word):
@@ -960,10 +978,11 @@ def not_attached(name, state, link):
 
 
 def trusted(record, channel):
-    """True when a result file's record is one this run may act on: a dict whose channel, when it has one, is this run's, and
-    whose timestamps, when it has them, are timestamps."""
+    """True when a result file's record is one this run may act on: a dict whose channel, when it has one, is this run's, whose
+    timestamps, when it has them, are timestamps, and that does not hold a Details without its top."""
     return (isinstance(record, dict) and ('channel' not in record or record['channel'] == channel)
-            and all(key not in record or stamp(record[key]) is not None for key in ('ts', 'details_ts')))
+            and all(key not in record or stamp(record[key]) is not None for key in ('ts', 'details_ts'))
+            and ('details_ts' not in record or 'ts' in record))
 
 
 def own_link(link, channel):
@@ -990,7 +1009,7 @@ def post(path, flags):
     folder = os.path.dirname(os.path.abspath(path))
     for t in tickets:  # a relative path is read from the batch file's folder, so the reviewed batch means one file
         if t.get('attach'):
-            found = load_image(os.path.join(folder, t['attach']))
+            found = load_image(os.path.join(folder, os.path.expanduser(t['attach'])))
             if isinstance(found, str):
                 refused.append(f'{t["id"]}: {one_line(t["attach"])}: {found}')
             else:
@@ -1002,8 +1021,9 @@ def post(path, flags):
     stale = [t['id'] for t in tickets if not isinstance(done, dict) or (t['id'] in done and not trusted(done[t['id']], channel))]
     if stale:
         who = f'a record for {cut(one_line(stale[0]), 60)}' if len(stale) == 1 else f'{len(stale)} records'
-        sys.exit(f'Not posted: {one_line(result_path)} holds {who} that this run cannot trust (another channel, or a timestamp that is not one). '
-                 'Move that file away to post the batch from the start.')
+        sys.exit(f'Not posted: {one_line(result_path)} holds {who} that this run cannot trust: it names another channel, or a timestamp '
+                 'that is not one. If the batch was posted to another channel, run it for that channel. '
+                 'Do not move the file away unless every ticket in it should be posted again.')
     code = post_code(['batch', channel, [[t['id'], t['top'], details_text(t)]
                                           + ([images[t['id']]['name'], images[t['id']]['sha256']] if t['id'] in images else [None, None])
                                           + recorded(done.get(t['id'], {})) for t in tickets]]) if images else None
@@ -1013,9 +1033,12 @@ def post(path, flags):
         for t in tickets:
             print(f'--- {t["id"]} ({mark(done.get(t["id"], {}), t.get("attach"))})\n{t["top"]}\n  [thread]\n{details_text(t)}\n')
             if t['id'] in images:
-                joined = os.path.join(folder, t['attach'])
-                shown = t['attach'] if os.path.isabs(t['attach']) else f"{t['attach']} (from the batch's folder: {joined})"
-                print('  [image, in the thread after the Details]\n' + '\n'.join(image_lines(images[t['id']], joined, shown)) + '\n')
+                attach = t['attach']
+                expanded = os.path.expanduser(attach)
+                joined = os.path.join(folder, expanded)
+                shown = attach if os.path.isabs(expanded) else f"{attach} (from the batch's folder: {joined})"
+                lines = image_lines(images[t['id']], joined if expanded == attach else attach, shown)
+                print('  [image, in the thread after the Details]\n' + '\n'.join(lines) + '\n')
         if images:
             print(f'Post code: {code}\nDry run: {count(len(tickets), "ticket")} and {count(len(images), "image")} for {channel}, '
                   f'nothing posted. Add --post --code={code} to post.')
@@ -1033,13 +1056,11 @@ def post(path, flags):
         state = done.setdefault(t['id'], {})
         if not state.get('ts'):
             sent = call('chat.postMessage', tok, channel=channel, text=t['top'], unfurl_links=False, unfurl_media=False)
-            # Slack answers with the conversation's own id, which can differ from the one asked for.
-            state['ts'], state['channel'] = sent['ts'], sent['channel']
+            state['ts'], state['channel'] = sent['ts'], channel  # never Slack's answered id: a rerun trusts only this run's channel
             save(result_path, done)
             time.sleep(1.2)
-        where = state.get('channel', channel)
         if not state.get('details_ts'):
-            reply = call('chat.postMessage', tok, channel=where, thread_ts=state['ts'], text=details_text(t), unfurl_links=False, unfurl_media=False)
+            reply = call('chat.postMessage', tok, channel=channel, thread_ts=state['ts'], text=details_text(t), unfurl_links=False, unfurl_media=False)
             state['details_ts'] = reply['ts']
             save(result_path, done)
             time.sleep(1.2)
@@ -1048,7 +1069,7 @@ def post(path, flags):
             state['file_id'], state['file_share'] = uploaded[t['id']], 'trying'  # saved before the call: Slack takes a share once
             save(result_path, done)
             try:
-                if share(tok, uploaded[t['id']], image['name'], where, state['ts']):
+                if share(tok, uploaded[t['id']], image['name'], channel, state['ts']):
                     state['file_share'] = 'done'
             except Refused as stop:
                 state['file_share'], state['file_error'] = 'refused', stop.error if isinstance(stop.error, str) else ''
@@ -1061,7 +1082,7 @@ def post(path, flags):
         if state.get('link'):  # read from the file: printed only when it is a link to this channel
             link = state['link'] if own_link(state['link'], channel) else f'the thread of {state["ts"]}'
         else:
-            link = state['link'] = call('chat.getPermalink', tok, read=True, channel=where, message_ts=state['ts']).get('permalink')
+            link = state['link'] = call('chat.getPermalink', tok, read=True, channel=channel, message_ts=state['ts']).get('permalink')
             save(result_path, done)
         print(f'{t["id"]}: {link}')
         if image and state.get('file_share') != 'done':
@@ -1459,13 +1480,14 @@ def own_details(reply, ticket):
 
 def own_parts(thread, ticket):
     """The ts of the replies that are part of a ticket, not answers: its author's Details, and the image the script put
-    right after the first of them, a message of the same author with one file and no text."""
+    right after the first of them, a message of the same author with no text and one file under the name the script gives."""
     details = [n for n, r in enumerate(thread) if own_details(r, ticket)]
     kept = {thread[n].get('ts') for n in details}
     if details and details[0] + 1 < len(thread):
         image = thread[details[0] + 1]
         files = image.get('files')
-        if same_author(image, ticket) and isinstance(files, list) and len(files) == 1 and not clean(image.get('text') or '').strip():
+        if (same_author(image, ticket) and isinstance(files, list) and len(files) == 1 and not clean(image.get('text') or '').strip()
+                and isinstance(files[0], dict) and any(files[0].get(key) in OWN_IMAGES for key in ('name', 'title'))):
             kept.add(image.get('ts'))
     return kept
 

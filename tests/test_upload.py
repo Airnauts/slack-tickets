@@ -18,7 +18,7 @@ from unittest import mock
 
 from helpers import (CHANNEL, FILE_ID, OTHER_CHANNEL, REAL_CALL, REAL_OPEN_UPLOAD, REAL_OPENER_OPEN, REAL_URLOPEN, THIRD_CHANNEL,
                      UPLOAD_URL, Sent, TicketsTestCase)
-from test_attach import AttachTestCase, ImageBytes, chunk
+from test_attach import WRONG_CODE, AttachTestCase, ImageBytes, chunk
 from test_list_answers import LABEL_REFUSAL, T1, T2, US, lines_of, said, top
 
 LINK = 'https://acme.slack.com/archives/C0000000000/p1700000000000100'
@@ -344,10 +344,10 @@ class ReplyUploadTests(AttachTestCase):
 
 def link(number):
     """The permalink the fake gives the top-level message of the number-th ticket posted when each ticket takes two texts."""
-    return f'https://acme.slack.com/archives/{OTHER_CHANNEL}/p{1700000000 + 2 * number - 1}000100'
+    return f'https://acme.slack.com/archives/{CHANNEL}/p{1700000000 + 2 * number - 1}000100'
 
 
-OLD_LINK = f'https://acme.slack.com/archives/{OTHER_CHANNEL}/p1700000100000100'
+OLD_LINK = f'https://acme.slack.com/archives/{CHANNEL}/p1700000100000100'
 
 
 def not_attached(count):
@@ -384,7 +384,6 @@ class BatchUploadTests(AttachTestCase):
         self.slack.respond('chat.getPermalink', lambda channel, message_ts, **payload: {
             'ok': True, 'permalink': f'https://acme.slack.com/archives/{channel}/p{message_ts.replace(".", "")}'})
         self.slack.uploads()
-        self.set_channel(OTHER_CHANNEL)
         self.image = self.save('shot.png', ImageBytes.png(extra=[chunk(b'tEXt', b'Comment\x00TOPSECRET')])[0])
         self.result = os.path.join(self.tmp, 'batch.result.json')
 
@@ -433,8 +432,8 @@ class BatchUploadTests(AttachTestCase):
         self.assertEqual((texts[0]['text'], texts[1]['thread_ts'], texts[1]['text']),
                          (top('Question a?'), '1700000001.000100', '*Details*\nAbout a.'))
         self.assertEqual(self.slack.made('files.completeUploadExternal'), [
-            {'files': '[{"id": "F0000000001", "title": "image-1.png"}]', 'channel_id': OTHER_CHANNEL, 'thread_ts': '1700000001.000100'}])
-        self.assertEqual(self.recorded(), {'a': {'ts': '1700000001.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000002.000100',
+            {'files': '[{"id": "F0000000001", "title": "image-1.png"}]', 'channel_id': CHANNEL, 'thread_ts': '1700000001.000100'}])
+        self.assertEqual(self.recorded(), {'a': {'ts': '1700000001.000100', 'channel': CHANNEL, 'details_ts': '1700000002.000100',
                                                  'file_id': FILE_ID, 'file_share': 'done', 'link': link(1)}})
         self.assertEqual(lines_of(result.out), [f'a: {link(1)}', f'Posted 1 ticket. Results: {self.result}'])
         self.assertEqual(self.sleeps.call_count, 3)
@@ -524,7 +523,7 @@ class BatchUploadTests(AttachTestCase):
         first = self.post(batch)
         self.assertEqual(first.code, not_attached(1))
         self.assertEqual(lines_of(first.out), [f'a: {link(1)}', refused_line('a', link(1)), f'Posted 1 ticket. Results: {self.result}'])
-        self.assertEqual(self.recorded()['a'], {'ts': '1700000001.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000002.000100',
+        self.assertEqual(self.recorded()['a'], {'ts': '1700000001.000100', 'channel': CHANNEL, 'details_ts': '1700000002.000100',
                                                 'file_id': FILE_ID, 'file_share': 'refused',
                                                 'file_error': 'slack_connect_file_upload_sharing_blocked', 'link': link(1)})
         self.assert_clean(first)
@@ -563,14 +562,14 @@ class BatchUploadTests(AttachTestCase):
                                                         'files.completeUploadExternal'])
                 kept = self.recorded()
                 ts = kept['a']['ts']
-                self.assertEqual(kept['a'], {'ts': ts, 'channel': OTHER_CHANNEL, 'details_ts': kept['a']['details_ts'],
+                self.assertEqual(kept['a'], {'ts': ts, 'channel': CHANNEL, 'details_ts': kept['a']['details_ts'],
                                              'file_id': FILE_ID, 'file_share': 'trying'})
                 self.assert_clean(first)
                 again = self.post(batch)
                 self.assertEqual(self.slack.methods(), ['chat.getPermalink'])
                 self.assertEqual(self.upload.sent, [])
                 self.assertEqual(again.code, not_attached(1))
-                where = f'https://acme.slack.com/archives/{OTHER_CHANNEL}/p{ts.replace(".", "")}'
+                where = f'https://acme.slack.com/archives/{CHANNEL}/p{ts.replace(".", "")}'
                 self.assertEqual(lines_of(again.out), [f'a: {where}', unknown_line('a', where), f'Posted 1 ticket. Results: {self.result}'])
                 self.assertEqual(self.recorded()['a'], dict(kept['a'], link=where))
                 third = self.post(batch)
@@ -633,7 +632,7 @@ class BatchUploadTests(AttachTestCase):
         self.assertEqual([self.recorded()[i]['file_share'] for i in 'ab'], ['trying', 'done'])
 
     def test_a_rerun_from_each_recorded_state(self):
-        old = {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL}
+        old = {'ts': '1700000100.000100', 'channel': CHANNEL}
         posted = dict(old, details_ts='1700000101.000100', link=OLD_LINK)
         everything = ['files.getUploadURLExternal', 'chat.postMessage', 'chat.postMessage', 'files.completeUploadExternal', 'chat.getPermalink']
         rows = {
@@ -658,15 +657,15 @@ class BatchUploadTests(AttachTestCase):
                 self.assert_clean(result)
 
     def test_a_rerun_never_shares_a_file_id_read_from_the_result_file(self):
-        self.write_json('batch.result.json', {'a': {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000101.000100',
+        self.write_json('batch.result.json', {'a': {'ts': '1700000100.000100', 'channel': CHANNEL, 'details_ts': '1700000101.000100',
                                                     'file_id': 'F9999999999'}})
         self.assertIsNone(self.post(self.make()).code)
         self.assertEqual(self.slack.made('files.completeUploadExternal'), [
-            {'files': '[{"id": "F0000000001", "title": "image-1.png"}]', 'channel_id': OTHER_CHANNEL, 'thread_ts': '1700000100.000100'}])
+            {'files': '[{"id": "F0000000001", "title": "image-1.png"}]', 'channel_id': CHANNEL, 'thread_ts': '1700000100.000100'}])
         self.assertEqual(self.recorded()['a']['file_id'], FILE_ID)
 
     def test_a_rerun_prints_a_recorded_error_only_as_a_plain_word(self):
-        posted = {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000101.000100', 'link': OLD_LINK,
+        posted = {'ts': '1700000100.000100', 'channel': CHANNEL, 'details_ts': '1700000101.000100', 'link': OLD_LINK,
                   'file_share': 'refused'}
         for error, shown in (('missing_scope', f'missing_scope: {MEANINGS["missing_scope"]}'), ('some_new_word', 'some_new_word'),
                              ('bad\nword', 'unknown_error'), ('Upper', 'unknown_error'), (42, 'unknown_error'), (None, 'unknown_error'),
@@ -680,8 +679,9 @@ class BatchUploadTests(AttachTestCase):
                 self.assertNotIn(TOKEN, result.out + str(result.code))
 
     def refusal(self, who='a record for a'):
-        return (f'Not posted: {self.result} holds {who} that this run cannot trust (another channel, or a timestamp that is not one). '
-                'Move that file away to post the batch from the start.')
+        return (f'Not posted: {self.result} holds {who} that this run cannot trust: it names another channel, or a timestamp that is not one. '
+                'If the batch was posted to another channel, run it for that channel. '
+                'Do not move the file away unless every ticket in it should be posted again.')
 
     def test_a_planted_record_cannot_send_the_details_and_the_image_to_another_channel(self):
         batch = self.make()
@@ -695,16 +695,29 @@ class BatchUploadTests(AttachTestCase):
 
     def test_a_record_that_cannot_be_trusted_stops_an_image_batch_before_its_code_is_looked_at(self):
         batch = self.make(('a', 'b'), ('a', 'b'))
-        for record in ({'ts': 'x'}, {'ts': T1, 'details_ts': 'x'}, {'ts': T1, 'channel': CHANNEL}, [T1]):
+        for record in ({'ts': 'x'}, {'ts': T1, 'details_ts': 'x'}, {'ts': T1, 'channel': OTHER_CHANNEL}, {'details_ts': T1},
+                       {'details_ts': T1, 'channel': CHANNEL}, [T1]):
             with self.subTest(record=record):
                 self.write_json('batch.result.json', {'b': record})
                 outcome = self.run_main(batch, '--post', '--code=' + '0' * 16)
                 self.assertEqual((outcome.code, outcome.out), (self.refusal('a record for b'), ''))
                 self.assertEqual((self.slack.calls, self.upload.sent), ([], []))
 
+    def test_a_slack_answer_naming_another_channel_is_not_where_anything_goes_or_what_is_recorded(self):
+        batch = self.make()
+        first = self.post(batch)
+        self.assertIsNone(first.code)
+        self.assertEqual([p['channel'] for p in self.slack.made('chat.postMessage')], [CHANNEL, CHANNEL])
+        self.assertEqual([p['channel_id'] for p in self.slack.made('files.completeUploadExternal')], [CHANNEL])
+        self.assertEqual([p['channel'] for p in self.slack.made('chat.getPermalink')], [CHANNEL])
+        self.assertEqual(self.recorded()['a']['channel'], CHANNEL)
+        again = self.post(batch)
+        self.assertEqual((again.code, self.slack.calls, self.upload.sent), (None, [], []))
+        self.assertIn('Posted 1 ticket.', again.out)
+
     def test_the_dry_run_shows_where_a_partly_posted_ticket_stands(self):
         batch = self.make(('a',), ('a', 'b', 'c'))
-        self.write_json('batch.result.json', {'a': {'ts': T1, 'channel': OTHER_CHANNEL}, 'b': {'ts': T2},
+        self.write_json('batch.result.json', {'a': {'ts': T1, 'channel': CHANNEL}, 'b': {'ts': T2},
                                               'c': {'ts': T1, 'file_share': 'done'}})
         out = self.run_main(batch).out
         self.assertIn(f'--- a (top posted at {T1}; to post: Details, image)\n', out)
@@ -719,8 +732,7 @@ class BatchUploadTests(AttachTestCase):
         self.slack.calls.clear()
         self.upload.sent.clear()
         stale = self.run_main(batch, '--post', f'--code={old}')
-        self.assertEqual(stale.code, 'Not posted: --code= is not the post code of this batch: the text or the image changed since that dry run. '
-                                     'Run the dry run again and show it.')
+        self.assertEqual(stale.code, WRONG_CODE)
         self.assertEqual((stale.out, self.slack.calls, self.upload.sent), ('', [], []))
         dry = self.run_main(batch).out
         self.assertIn('--- a (posted, image not attached: drag it in by hand)\n', dry)
@@ -733,9 +745,9 @@ class BatchUploadTests(AttachTestCase):
         self.assertEqual(len(self.upload.sent), 1)
 
     def test_a_link_read_from_the_result_file_is_printed_only_when_it_is_a_slack_link_of_this_runs_channel(self):
-        base = f'https://acme.slack.com/archives/{OTHER_CHANNEL}/p1700000100000100'
-        posted = {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000101.000100', 'file_share': 'done'}
-        good = [base, base + '?thread_ts=1700000100.000100&cid=' + OTHER_CHANNEL, f'https://acme.enterprise.slack.com/archives/{OTHER_CHANNEL}/p1']
+        base = f'https://acme.slack.com/archives/{CHANNEL}/p1700000100000100'
+        posted = {'ts': '1700000100.000100', 'channel': CHANNEL, 'details_ts': '1700000101.000100', 'file_share': 'done'}
+        good = [base, base + '?thread_ts=1700000100.000100&cid=' + CHANNEL, f'https://acme.enterprise.slack.com/archives/{CHANNEL}/p1']
         bad = [f'https://acme.slack.com/archives/{THIRD_CHANNEL}/p1700000100000100', base.replace('https', 'http'),
                base.replace('acme.', ''), base.replace('acme.slack.com', 'evil.example'), base.replace('slack.com', 'slack.com.evil.example'),
                base.replace('acme', 'user@acme'), base.replace('slack.com', 'slack.com:8443'), base + '\n', base + '\x1b[31m',
@@ -753,7 +765,7 @@ class BatchUploadTests(AttachTestCase):
                 self.assertEqual(self.slack.calls, [])
 
     def test_the_not_attached_line_names_a_recorded_link_only_when_it_is_a_slack_link_of_this_runs_channel(self):
-        posted = {'ts': '1700000100.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000101.000100', 'file_share': 'trying'}
+        posted = {'ts': '1700000100.000100', 'channel': CHANNEL, 'details_ts': '1700000101.000100', 'file_share': 'trying'}
         thread = 'the thread of 1700000100.000100'
         for link, shown in ((OLD_LINK, OLD_LINK), (OLD_LINK + '\n', thread), ('https://evil.example/x', thread)):
             with self.subTest(link=link):
@@ -776,8 +788,7 @@ class BatchUploadTests(AttachTestCase):
                 change()
                 self.slack.calls.clear()
                 result = self.run_main(batch, '--post', f'--code={code}')
-                self.assertEqual(result.code, 'Not posted: --code= is not the post code of this batch: the text or the image changed since '
-                                              'that dry run. Run the dry run again and show it.')
+                self.assertEqual(result.code, WRONG_CODE)
                 self.assertEqual((result.out, self.slack.calls, self.upload.sent), ('', [], []))
                 self.assertFalse(os.path.exists(self.result))
 

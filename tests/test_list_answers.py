@@ -594,6 +594,12 @@ class AnswersTests(SlackTestCase):
         del self.thread[-1]['user']
         self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
 
+    def test_the_tickets_image_is_known_by_the_name_the_script_gives_it(self):
+        for files in ([{'name': 'image-1.png'}], [{'name': 'image-1.jpg'}], [{'title': 'image-1.png'}], [{'name': 'x.png', 'title': 'image-1.jpg'}]):
+            with self.subTest(files=files):
+                self.details_and_image(files=files)
+                self.assertEqual(lines_of(self.answers('--peek')), ['No new replies.', '1 ticket open.'])
+
     def test_an_image_with_only_blanks_for_text_is_still_the_tickets(self):
         self.details_and_image(text=' \n  ')
         self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
@@ -623,6 +629,11 @@ class AnswersTests(SlackTestCase):
             'a second Details before it': ((ann_in_between, again), {}, '[1 file(s) attached]'),
             'with text': ((), {'text': 'Here it is'}, 'Here it is [1 file(s) attached]'),
             'two files': ((), {'files': [{'name': 'a.png'}, {'name': 'b.png'}]}, '[2 file(s) attached]'),
+            'a name of its own': ((), {'files': [{'name': 'screenshot.png'}]}, '[1 file(s) attached]'),
+            'a name that only starts like the scripts': ((), {'files': [{'name': 'image-1.png.exe'}]}, '[1 file(s) attached]'),
+            'a file with no name': ((), {'files': [{'id': 'F1'}]}, '[1 file(s) attached]'),
+            'a file that is not a dict': ((), {'files': ['image-1.png']}, '[1 file(s) attached]'),
+            'a name that is not text': ((), {'files': [{'name': ['image-1.png'], 'title': {'a': 1}}]}, '[1 file(s) attached]'),
             'from a person': ((), {'user': ANN}, '[1 file(s) attached]'),
             'from another app': ((), {'user': None, 'bot_id': 'B0000000002'}, '[1 file(s) attached]'),
             'with no files': ((), {'files': []}, f'    {BOT}, '),
@@ -1065,7 +1076,8 @@ class PostTests(SlackTestCase):
         self.assertEqual(sent[0], {'channel': CHANNEL, 'text': top(), 'unfurl_links': False, 'unfurl_media': False})
         self.assertEqual(sent[1]['thread_ts'], '1700000001.000100')
         self.assertEqual(sent[1]['text'], '*Details*\nWhat led to this.')
-        self.assertEqual(sent[1]['channel'], OTHER_CHANNEL)  # the conversation id Slack answered with
+        self.assertEqual([p['channel'] for p in sent], [CHANNEL] * 4)
+        self.assertEqual([p['channel'] for p in self.slack.made('chat.getPermalink')], [CHANNEL] * 2)
         self.assertNotIn('thread_ts', sent[2])
         self.assertEqual(sent[3]['thread_ts'], '1700000003.000100')
         self.assertEqual(self.sleeps.call_count, 4)
@@ -1076,14 +1088,25 @@ class PostTests(SlackTestCase):
         result = self.run_main(path, '--post')
         saved = self.read_json('batch.result.json')
         self.assertEqual(saved['ship-friday'], {
-            'ts': '1700000001.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000002.000100',
-            'link': 'https://example.com/C1111111111/p1700000001.000100'})
+            'ts': '1700000001.000100', 'channel': CHANNEL, 'details_ts': '1700000002.000100',
+            'link': 'https://example.com/C0000000000/p1700000001.000100'})
         self.assertEqual(sorted(saved), ['ship-friday', 'wording'])
-        self.assertIn('ship-friday: https://example.com/C1111111111/p1700000001.000100\n', result.out)
+        self.assertIn('ship-friday: https://example.com/C0000000000/p1700000001.000100\n', result.out)
         self.assertEqual(lines_of(result.out)[-1], f'Posted 2 tickets. Results: {os.path.join(self.tmp, "batch.result.json")}')
 
+    def test_what_slack_answers_for_the_conversation_is_neither_where_a_ticket_goes_nor_what_is_recorded(self):
+        self.fake_post()
+        path = self.batch()
+        self.assertIsNone(self.run_main(path, '--post').code)
+        self.assertEqual({record['channel'] for record in self.read_json('batch.result.json').values()}, {CHANNEL})
+        self.slack.calls.clear()
+        again = self.run_main(path, '--post')
+        self.assertIsNone(again.code)
+        self.assertEqual(self.slack.calls, [])
+        self.assertIn('Posted 2 tickets.', again.out)
+        self.assertIn('--- ship-friday (already posted)', self.run_main(path).out)
+
     def test_a_second_run_posts_nothing_again(self):
-        self.set_channel(OTHER_CHANNEL)
         self.fake_post()
         path = self.batch()
         self.run_main(path, '--post')
@@ -1094,17 +1117,16 @@ class PostTests(SlackTestCase):
         self.assertIn('Posted 2 tickets.', result.out)
 
     def test_a_run_that_stopped_halfway_posts_only_what_is_missing(self):
-        self.set_channel(OTHER_CHANNEL)
         self.fake_post()
         path = self.batch()
         self.write_json('batch.result.json', {
-            'ship-friday': {'ts': T1, 'channel': OTHER_CHANNEL, 'details_ts': T2, 'link': 'https://example.com/x'},
-            'wording': {'ts': T3, 'channel': OTHER_CHANNEL}})
+            'ship-friday': {'ts': T1, 'channel': CHANNEL, 'details_ts': T2, 'link': 'https://example.com/x'},
+            'wording': {'ts': T3, 'channel': CHANNEL}})
         self.run_main(path, '--post')
         sent = self.slack.made('chat.postMessage')
         self.assertEqual(len(sent), 1)
         self.assertEqual((sent[0]['channel'], sent[0]['thread_ts'], sent[0]['text']),
-                         (OTHER_CHANNEL, T3, '*Details*\nThe words.'))
+                         (CHANNEL, T3, '*Details*\nThe words.'))
         self.assertEqual([p['message_ts'] for p in self.slack.made('chat.getPermalink')], [T3])
 
     def test_a_batch_without_a_json_name_gets_a_result_name_appended(self):
@@ -1139,8 +1161,9 @@ class PostTests(SlackTestCase):
         result = os.path.join(self.tmp, 'batch.result.json')
 
         def refusal(who):
-            return (f'Not posted: {result} holds {who} that this run cannot trust (another channel, or a timestamp that is not one). '
-                    'Move that file away to post the batch from the start.')
+            return (f'Not posted: {result} holds {who} that this run cannot trust: it names another channel, or a timestamp that is not one. '
+                    'If the batch was posted to another channel, run it for that channel. '
+                    'Do not move the file away unless every ticket in it should be posted again.')
         planted = {'another channel': {'ts': T1, 'channel': THIRD_CHANNEL}, 'a channel that is a list': {'ts': T1, 'channel': [CHANNEL]},
                    'a channel that is a number': {'ts': T1, 'channel': 7}, 'a channel that is null': {'ts': T1, 'channel': None},
                    'a ts that is not one': {'ts': 'x'}, 'a ts that is a number': {'ts': 1700000000.0001},
@@ -1148,7 +1171,8 @@ class PostTests(SlackTestCase):
                    'a details_ts that is not one': {'ts': T1, 'details_ts': '1700000000'},
                    'a details_ts with a newline': {'ts': T1, 'details_ts': T2 + '\n'},
                    'a details_ts that is a number': {'ts': T1, 'details_ts': 5}, 'a record that is a list': [T1],
-                   'a record that is text': T1, 'a record that is null': None}
+                   'a record that is text': T1, 'a record that is null': None, 'a details_ts without a ts': {'details_ts': T2},
+                   'a details_ts without a ts, in this channel': {'details_ts': T2, 'channel': CHANNEL}}
         for why, record in planted.items():
             for flags in ((), ('--post',)):
                 with self.subTest(why=why, flags=flags):
@@ -1173,11 +1197,11 @@ class PostTests(SlackTestCase):
         self.write_json('batch.result.json', {'a\x1b[31m\nb': {'ts': 'x'}, 'c': {'ts': T1}})
         code = self.run_main(path, '--post').code
         self.assertNotRegex(code, '[\x1b\n]')
-        self.assertIn(' holds a record for a [31m b that this run cannot trust ', code)
+        self.assertIn(' holds a record for a [31m b that this run cannot trust: ', code)
         self.write_json('batch.result.json', {'a\x1b[31m\nb': {'ts': 'x'}, 'c': {'ts': 'y'}})
         code = self.run_main(path, '--post').code
         self.assertNotRegex(code, '[\x1b\n]')
-        self.assertIn(' holds 2 records that this run cannot trust ', code)
+        self.assertIn(' holds 2 records that this run cannot trust: ', code)
         self.assertEqual(self.slack.calls, [])
 
     def test_a_record_with_this_runs_channel_and_a_real_timestamp_is_trusted(self):
@@ -1192,12 +1216,13 @@ class PostTests(SlackTestCase):
 
     def test_a_route_is_valid_only_in_its_two_forms(self):
         good = ['app#12', 'slack-tickets#882', 'a.b_c-d#1', 'x' * 64 + '#1', 'app#9999999', 'ENG-1405', 'AB-1', 'A1-2',
-                'ABCDEFGHIJ-1', 'a#1', '9app#1', 'socket.io#5', 'a' + '-' * 63 + '#1']
+                'ABCDEFGHIJ-1', 'a#1', '9app#1', 'socket.io#5', 'a' + '-' * 63 + '#1', '.github#3', '_tools#4', '.hidden#1', '_x#1',
+                '.-a#1', '_.a#1', '.' * 63 + 'a#1', 'MY_PROJ-12', 'A_-1', 'A' + '_' * 9 + '-1', 'A1_B2-7']
         bad = ['x' * 65 + '#1', '#12', 'app#', 'app 12', 'app#12 ', ' app#12', 'app#12\n', 'eng-1405', 'E-1', '1ENG-2',
                'ABCDEFGHIJK-1', 'ENG-1405x', 'app#12345678', 'https://github.com/acme/app/pull/12', 'acme/app#12',
                '<@U0000000001>', 'app#\uff11\uff12', '\uff25NG-1', 'app#12\u200b', 'ENG\u20101405', '', 'app#1#2', '12',
-               ['app#1'], 'app#0', 'app#007', 'ENG-0', 'ENG-01', 12, True, '.github#3', '--post#1', '-x#1', '..#1', '.#1', '_x#1',
-               '-#1', '.hidden#1']
+               ['app#1'], 'app#0', 'app#007', 'ENG-0', 'ENG-01', 12, True, '--post#1', '-x#1', '..#1', '.#1', '-#1', '._#1', '_#1',
+               '__#1', '...#1', '._-#1', '.' * 64 + 'a#1', '_PROJ-1', 'MY_PROJ-', 'MY-PROJ-12', 'ENG_1405', 'A' + '_' * 10 + '-1', 'a_b-1']
         for route in good:
             with self.subTest(good=route):
                 self.assertEqual(self.route_problems(route), [])

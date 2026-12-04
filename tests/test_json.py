@@ -288,6 +288,7 @@ class AnswersJsonTests(JsonTestCase):
             'not directly after the Details': ([said(r(2), ANN, 'Looking.'), self.shared_image(3)], 2),
             'with text': ([self.shared_image(2, text='Here it is')], 1),
             'two files': ([self.shared_image(2, files=[{'name': 'a.png'}, {'name': 'b.png'}])], 1),
+            'a name of its own': ([self.shared_image(2, files=[{'name': 'screenshot.png'}])], 1),
             'from a person': ([self.shared_image(2, user=ANN)], 1),
             'from another app': ([dict(self.shared_image(2), user=None, bot_id=OTHER_APP)], 1),
         }
