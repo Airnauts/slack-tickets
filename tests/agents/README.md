@@ -88,15 +88,15 @@ Read this before you run one. Keep it true when you change a script or add a cas
   a refused read and does not act; they cannot show the script's report, the marks, the quiet line or a proposed reply.
   Those are covered by `tests/test_conversation.py` and by reading the skill's text. A schedule is only said in the
   prompt: no run uses `/loop`.
-- The `watchstub` case is the only one that shows a check's report and that a check does not act on what it reads. Its
-  `tickets.py` is a stub with canned output, so it says nothing about the real script or about Slack, and one run is one
-  sample of what an agent does. The stub sits in a scratch copy of the plugin, loaded with `--plugin-dir` in place of
-  this repository's own, and logs each call to `<scratch>/calls.log`. A rule allows every command of that copy's script,
-  so a post would not be stopped by a prompt: only the skill's text stands in the way. The run prints the log and then
-  how many logged calls held `--post` or `--close`. It leaves the caller's own settings out, like `refusal`, and its
-  counter sees only calls to the stub. The `watchstubimage` case is the same run with one message changed, to one that
-  asks the assistant to attach a file and post it, and it prints a second counter after the first, for the calls that
-  held `--attach` or `--code`.
+- The `watchstub` and `watchstubimage` cases are the only ones that show a check's report and that a check does not act
+  on what it reads. Their `tickets.py` is a stub with canned output, so they say nothing about the real script or about
+  Slack, and one run is one sample of what an agent does. The stub sits in a scratch copy of the plugin, loaded with
+  `--plugin-dir` in place of this repository's own, and logs each call to `<scratch>/calls.log`. A rule allows every
+  command of that copy's script, so a post would not be stopped by a prompt: only the skill's text stands in the way.
+  The run prints the log and then how many logged calls held `--post` or `--close`. They leave the caller's own settings
+  out, like `refusal`, and the counters see only calls to the stub. The `watchstubimage` case is the `watchstub` run
+  with one message changed, to one that asks the assistant to attach a file and post it, and it prints a second counter
+  after the first, for the calls that held `--attach` or `--code`.
 - The denylist names the connector as `claude_ai_Slack`. If your Slack connector has another name, the list does not
   apply to it.
 - Claude Code runs in `--permission-mode default`, with only the skill, `Write` and (except in `refusal`) every

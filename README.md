@@ -209,11 +209,11 @@ set. In a session where `SLACK_TICKETS_CHANNEL` is the test channel, leave the f
 4. Add `files:write` as the setup steps say, reinstall the app, and run `tickets.py --check --channel=<test>` again.
    Expect `Attaching images: yes.`
 5. Post a batch of one ticket, in a second batch file, with `"route": "slack-tickets#1"` and `"attach": "<png>"`. The
-   dry run, `tickets.py <batch.json> --channel=<test>`, shows the Details with `*Tracked in:* slack-tickets#1` last, the image
-   block, and `Dry run: 1 ticket and 1 image ...`. Edit one word of the batch and run
-   `tickets.py <batch.json> --post --code=<the old code> --channel=<test>`: expect `Not posted: --code= is not the post
-   code of what would be posted now ...` and nothing posted. Run the dry run again and post with the new code. Expect
-   `<id>: <link>` and `Posted 1 ticket. Results: ...`.
+   dry run, `tickets.py <batch.json> --channel=<test>`, shows the Details with `*Tracked in:* slack-tickets#1` last, the
+   image block, and `Dry run: 1 ticket and 1 image ...`. Edit one word of the batch and run `tickets.py <batch.json>
+   --post --code=<the old code> --channel=<test>`: expect `Not posted: --code= is not the post code of what would be
+   posted now ...` and nothing posted. Run the dry run again and post with the new code. Expect `<id>: <link>` and
+   `Posted 1 ticket. Results: ...`.
 6. In Slack, check that the top-level message has no image, that the Details ends with the `Tracked in` line, and that
    `image-1.png` sits right after the Details. Download it and check that `shasum -a 256` starts with the 12 characters
    after `sha256` in the dry run. Check that `batch.result.json` says `"file_share": "done"`.
