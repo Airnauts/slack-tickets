@@ -19,12 +19,13 @@ The examples below are shown wrapped. The real output is one line.
   any other shape is `null`.
 - `this_app` says whether this app's token posted a message. It is `null` when Slack did not say whose token it is.
 - `permalink` is the message's address in Slack. It is `null` when Slack gave no usable workspace address.
-- `--answers` and `--talk` remember what they showed, as the plain forms do. `--peek` remembers nothing. `--all` does
-  not mark replies or threads as shown; `--answers --all` still records where the oldest open ticket is. A note about
-  the remembering, such as a folder that could not be written, goes to stderr, never into the document.
-- `null` means "not known", never "no". Some fields come from a lookup that can fail or that a command does not make:
-  `this_app` and `permalink` from the token's own ids, and a poster's `name` or a message's `name` from the user
-  lookup. `--answers --json` looks up the name of the user behind a ticket an app posted, which the plain form never
+- `--answers` and `--talk` remember what they showed, as the plain forms do. `--peek` marks nothing as shown and
+  records no bound. `--all` does not mark replies or threads as shown; `--answers --all` still records where the oldest
+  open ticket is. Each run keeps the names it looked up. A note about the remembering, such as a folder that could not
+  be written, goes to stderr, never into the document.
+- Some fields come from a lookup that can fail or that a command does not make: `this_app` and `permalink` from the
+  token's own ids, and a poster's `name` or a message's `name` from the user lookup. In these, `null` means "not known",
+  never "no". `--answers --json` looks up the name of the user behind a ticket an app posted, which the plain form never
   does; when that lookup fails the name is `null` and the document is still printed.
 - A state of the caller's own (`SLACK_TICKETS_STATE`, or `--state=<name>` with `--list`, `--answers` or `--talk`) is
   named in `state`. It is `null` for the shared one.

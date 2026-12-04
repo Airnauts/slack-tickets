@@ -889,7 +889,7 @@ class DocumentedTests(JsonTestCase):
 
     def test_no_section_names_a_field_the_contract_does_not_have(self):
         sections = self.sections()
-        fields = self.names(SCHEMA) | {'ts', 'name'}
+        fields = set().union(*(self.names(schema) for schema in SCHEMA.values()))
         for title in list(SECTIONS.values()) + ['Shared parts']:
             for word in sorted(self.ticked(sections[title])):
                 with self.subTest(section=title, word=word):
