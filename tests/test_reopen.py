@@ -1,12 +1,16 @@
 """--reopen: takes this token's check mark off a ticket, and moves every state's read bound back to the ticket when it
 ends open. A token can remove only its own reaction, so its author's check mark stays."""
 import contextlib
+import io
 import os
+import shutil
+import sys
 import unittest
 from unittest import mock
 
-from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, FakeChannel
+from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, FakeChannel, within
 from test_list_answers import ANN, BOT, CLOSED_BY_US, STRANGERS, T1, T2, T3, US, SlackTestCase, said, ticket, top
+from test_state import commit, git, make_repo, needs_git, needs_links
 
 STATE = '.slack-tickets/state.json'
 NAMED = '.slack-tickets/state-w.json'
@@ -19,6 +23,17 @@ UNKNOWN_AUTHOR = ("Whether its author's check mark is still on it could not be c
                   'tickets.py --list shows whether it is open.')
 MALFORMED = "Not reopened: the argument is the ticket's timestamp, as printed by --answers (like 1700000000.000100)."
 NOT_A_TICKET = 'Not reopened: that timestamp is not a ticket in this channel.'
+
+
+class Flushing(io.StringIO):
+    """A stdout that remembers what it held at each flush."""
+    def __init__(self):
+        super().__init__()
+        self.flushed = []
+
+    def flush(self):
+        self.flushed.append(self.getvalue())
+        super().flush()
 
 
 def refuse(code):
@@ -141,6 +156,45 @@ class ReopenTests(SlackTestCase):
                 self.assertEqual(result.code, self.tickets.__doc__)
                 self.assertEqual((result.out, self.slack.calls), ('', []))
 
+    def test_two_of_reply_close_and_reopen_in_one_call_print_the_usage(self):
+        note = self.write('note.txt', '*Reply* (Jo Tester): XLSX only.')
+        for argv in (('--reopen', T1, '--close'), ('--close', T1, '--reopen'), ('--reply', T1, note, '--reopen'),
+                     ('--reply', T1, note, '--close'), ('--reply', T1, note, '--close', '--post'),
+                     ('--reopen', T1, note, '--reply', '--post'), ('--reopen', T1, '--reply', '--close')):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual(result.code, self.tickets.__doc__)
+                self.assertEqual((result.out, self.slack.calls), ('', []))
+
+    def test_reactions_that_are_oddly_shaped_stop_the_run_before_anything_is_removed(self):
+        marked = [{'name': 'white_check_mark', 'users': [BOT]}]
+        for why, found in {'a number': {'reactions': 5}, 'a string': {'reactions': 'x'}, 'a dict': {'reactions': {'a': 1}},
+                           'a list of numbers': {'reactions': [5]},
+                           'users that are a number': {'reactions': [{'name': 'white_check_mark', 'users': 5}]},
+                           'a user that is a list': {'reactions': [{'name': 'white_check_mark', 'users': [['U1']]}]},
+                           'an author that is a list': {'reactions': marked, 'user': [ANN], 'bot_id': None}}.items():
+            with self.subTest(why=why):
+                self.slack.calls.clear()
+                result = self.reopen(ticket(T1, **found))
+                self.assertTrue(str(result.code).startswith('Not reopened: '), result.code)
+                self.assertEqual((result.out, self.slack.methods()), ('', ['conversations.replies']))
+
+    def test_what_happened_to_the_check_mark_is_printed_and_flushed_before_a_state_is_touched(self):
+        seen = []
+        for own, lines in ((US, f'Reopened {T1}.\n'),
+                           (refuse('auth.test: invalid_auth'), f"Took this app's check mark off {T1}.\n{UNKNOWN_AUTHOR}\n")):
+            with self.subTest(lines=lines):
+                out = Flushing()
+                seen.clear()
+                self.patch(self.tickets, 'lower_bounds', lambda channel, ts: seen.append((out.getvalue(), list(out.flushed))) or ([], 0))
+                self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1, reactions=CLOSED_BY_US)]})
+                self.slack.respond('auth.test', own)
+                self.slack.respond('reactions.remove', {'ok': True})
+                sys.argv = ['tickets.py', '--reopen', T1]
+                with contextlib.redirect_stdout(out):
+                    self.tickets.main()
+                self.assertEqual(seen, [(lines, [lines])])
+
     def test_a_reading_command_given_with_it_removes_nothing(self):
         self.history()
         self.slack.respond('auth.test', US)
@@ -240,10 +294,10 @@ class ReopenBoundTests(BoundFixture):
 
     def test_names_that_are_not_state_names_are_ignored(self):
         old = self.old_ticket()
-        for name in ('state-A.json', 'state-..json', 'state-.json', 'state-a_b.json', 'state-x.txt'):
+        for name in ('state-..json', 'state-.json', 'state-a_b.json', 'state-x.txt'):
             self.remember_bound(self.at(2), f'.slack-tickets/{name}')
         self.run_main('--reopen', old)
-        for name in ('state-A.json', 'state-..json', 'state-.json', 'state-a_b.json', 'state-x.txt'):
+        for name in ('state-..json', 'state-.json', 'state-a_b.json', 'state-x.txt'):
             self.assertEqual(self.bound(f'.slack-tickets/{name}'), {CHANNEL: self.at(2)})
 
     def test_a_linked_state_file_is_not_written_through(self):
@@ -288,7 +342,7 @@ class ReopenBoundTests(BoundFixture):
         for name in names:
             self.remember_bound(self.at(2), f'.slack-tickets/state-{name}.json')
         result = self.run_main('--reopen', old)
-        self.assertEqual(result.out, f'Reopened {old}.\nThe read bound was not moved back for 3 more named states.\n')
+        self.assertEqual(result.out, f'Reopened {old}.\nThe read bound was not moved back for 3 more named states: s50, s51, s52.\n')
         for name in names[:50]:
             self.assertEqual(self.bound(f'.slack-tickets/state-{name}.json'), {CHANNEL: old})
         for name in names[50:]:
@@ -352,6 +406,217 @@ class ReopenBoundTests(BoundFixture):
                                      'There the ticket may stay off the list until tickets.py --answers --all runs.\n')
         with open(STATE, encoding='utf-8') as source:
             self.assertEqual(source.read(), '{not json')
+
+
+class HostileStateTests(BoundFixture):
+    """A state file is untrusted. Whatever one holds, --reopen has said what it did to the check mark, leaves the file as
+    it found it when it cannot move its bound, names the state and goes on to the next."""
+    NOT_MOVED = ('The read bound could not be moved back for: {}. There the ticket may stay off the list until '
+                 'tickets.py --answers --all runs.\n')
+
+    def planted(self, name, **content):
+        return self.write_json(f'.slack-tickets/state-{name}.json', dict({'seen': {}, 'names': {}}, **content))
+
+    def two_states(self):
+        """The old ticket, and the shared state and one called bbb, both ready to be moved."""
+        old = self.old_ticket()
+        self.remember_bound(self.at(2))
+        self.remember_bound(self.at(2), '.slack-tickets/state-bbb.json')
+        return old
+
+    def assert_moved(self, old):
+        for path in (STATE, '.slack-tickets/state-bbb.json'):
+            self.assertEqual(self.bound(path), {CHANNEL: old})
+
+    def test_a_state_nested_too_deep_to_write_is_left_alone_and_named_and_the_next_one_is_moved(self):
+        old = self.two_states()
+        deep = '{"junk": ' + '[' * 5000 + ']' * 5000 + ', "oldest_open": {"' + CHANNEL + '": "' + self.at(2) + '"}}'
+        path = self.write('.slack-tickets/state-aaa.json', deep)
+        result = self.run_main('--reopen', old)
+        self.assertIsNone(result.code)
+        self.assertEqual(result.out, f'Reopened {old}.\n' + self.NOT_MOVED.format('aaa'))
+        with open(path, encoding='utf-8') as source:
+            self.assertEqual(source.read(), deep)
+        self.assert_moved(old)
+
+    def test_a_state_over_one_megabyte_is_left_alone_and_named(self):
+        old = self.two_states()
+        path = self.planted('aaa', names={'U1': 'x' * 2_000_000}, oldest_open={CHANNEL: self.at(2)})
+        with open(path, encoding='utf-8') as source:
+            before = source.read()
+        result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\n' + self.NOT_MOVED.format('aaa'))
+        with open(path, encoding='utf-8') as source:
+            self.assertEqual(source.read(), before)
+        self.assert_moved(old)
+
+    def test_states_that_are_not_objects_or_not_json_are_named_and_the_rest_moved(self):
+        old = self.two_states()
+        self.write('.slack-tickets/state-aaa.json', '[1, 2]')
+        self.write('.slack-tickets/state-aab.json', '{not json')
+        self.write('.slack-tickets/state-aac.json', '{"oldest_open": []}')
+        result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\n' + self.NOT_MOVED.format('aaa, aab'))
+        self.assert_moved(old)
+
+    def test_a_named_pipe_among_the_states_is_never_waited_for(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('named pipes are not available here')
+        old = self.two_states()
+        os.mkfifo('.slack-tickets/state-aaa.json')
+        with within(15):
+            result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\n')
+        self.assert_moved(old)
+
+    def test_a_named_pipe_in_the_place_of_the_shared_state_is_never_waited_for(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('named pipes are not available here')
+        old = self.old_ticket()
+        self.remember_bound(self.at(2), '.slack-tickets/state-bbb.json')
+        os.mkfifo(STATE)
+        with within(15):
+            result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\n' + self.NOT_MOVED.format('shared'))
+        self.assertEqual(self.bound('.slack-tickets/state-bbb.json'), {CHANNEL: old})
+
+    def test_a_state_that_cannot_be_written_does_not_stop_the_next(self):
+        old = self.two_states()
+        real = self.tickets.write_state
+
+        def write_state(path, state):
+            if path.endswith('state.json'):
+                raise PermissionError(13, 'read-only')
+            return real(path, state)
+        self.patch(self.tickets, 'write_state', write_state)
+        result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\n' + self.NOT_MOVED.format('shared'))
+        self.assertEqual(self.bound('.slack-tickets/state-bbb.json'), {CHANNEL: old})
+
+    def test_a_state_that_cannot_be_serialised_is_named_and_the_next_one_is_moved(self):
+        old = self.two_states()
+        real = self.tickets.lowered
+
+        def lowered(path, channel, ts):
+            found = real(path, channel, ts)
+            if path.endswith('state.json'):
+                found['junk'] = {1, 2}
+            return found
+        self.patch(self.tickets, 'lowered', lowered)
+        with open(STATE, encoding='utf-8') as source:
+            before = source.read()
+        result = self.run_main('--reopen', old)
+        self.assertEqual(result.out, f'Reopened {old}.\n' + self.NOT_MOVED.format('shared'))
+        with open(STATE, encoding='utf-8') as source:
+            self.assertEqual(source.read(), before)
+        self.assertEqual(self.bound('.slack-tickets/state-bbb.json'), {CHANNEL: old})
+
+
+@needs_git
+class StatePlacesTests(BoundFixture):
+    """A state may be kept in the main checkout and in a worktree's own folder. Every place that holds a later bound
+    is moved back, so the ticket stays listed when one of them is lost."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo, self.tree = os.path.join(self.tmp, 'repo'), os.path.join(self.tmp, 'tree')
+        os.makedirs(self.repo)
+        make_repo(self.repo)
+        git('worktree', 'add', '-q', self.tree, cwd=self.repo)
+        os.chdir(self.tree)
+
+    def place(self, folder, name, bound):
+        return self.write_json(os.path.join(folder, '.slack-tickets', name),
+                               {'seen': {}, 'names': {}, 'oldest_open': {CHANNEL: bound}})
+
+    def held(self, folder, name):
+        return self.read_json(os.path.join(folder, '.slack-tickets', name))['oldest_open']
+
+    def test_the_shared_state_and_a_named_one_are_moved_in_both_places(self):
+        old = self.old_ticket()
+        for folder in (self.repo, self.tree):
+            for name in ('state.json', 'state-w.json'):
+                self.place(folder, name, self.at(2))
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+        for folder in (self.repo, self.tree):
+            for name in ('state.json', 'state-w.json'):
+                self.assertEqual(self.held(folder, name), {CHANNEL: old})
+
+    def test_a_place_without_a_later_bound_is_left_alone(self):
+        old = self.old_ticket()
+        self.place(self.repo, 'state.json', self.at(2))
+        self.place(self.tree, 'state.json', self.at(30))
+        self.assertEqual(self.run_main('--reopen', old).out, f'Reopened {old}.\n')
+        self.assertEqual(self.held(self.repo, 'state.json'), {CHANNEL: old})
+        self.assertEqual(self.held(self.tree, 'state.json'), {CHANNEL: self.at(30)})
+        self.assertFalse(os.path.exists(os.path.join(self.tree, '.slack-tickets', 'state-w.json')))
+
+
+class StateNamesTests(BoundFixture):
+    """Which named states --reopen looks at, and what it says about the ones it does not."""
+    LEFT = 'The read bound was not moved back for {}\n'
+
+    def states(self, names, folder=''):
+        for name in names:
+            self.remember_bound(self.at(2), os.path.join(folder, '.slack-tickets', f'state-{name}.json'))
+
+    def reopen_with_a_cap_of(self, cap):
+        old = self.old_ticket()
+        self.patch(self.tickets, 'NAMED_STATES', cap)
+        return old, self.run_main('--reopen', old).out
+
+    def test_the_line_names_up_to_five_of_the_states_it_left_and_counts_the_rest(self):
+        for names, line in (('n1 n2 n3', '3 more named states: n1, n2, n3.'), ('n1', '1 more named state: n1.'),
+                            ('n1 n2 n3 n4 n5', '5 more named states: n1, n2, n3, n4, n5.'),
+                            ('n1 n2 n3 n4 n5 n6', '6 more named states: n1, n2, n3, n4, n5 (and 1 more).'),
+                            ('n1 n2 n3 n4 n5 n6 n7 n8', '8 more named states: n1, n2, n3, n4, n5 (and 3 more).')):
+            with self.subTest(names=names):
+                shutil.rmtree('.slack-tickets', ignore_errors=True)
+                self.states(['n0'] + names.split())
+                old, out = self.reopen_with_a_cap_of(1)
+                self.assertEqual(out, f'Reopened {old}.\n' + self.LEFT.format(line))
+                self.assertEqual(self.bound('.slack-tickets/state-n0.json'), {CHANNEL: old})
+
+    def test_states_that_are_tracked_linked_or_not_files_use_up_none_of_the_cap(self):
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(repo)
+        make_repo(repo)
+        os.chdir(repo)
+        tracked = ['a00', 'a01']
+        self.states(tracked, repo)
+        git('add', '-f', '.slack-tickets/state-a00.json', '.slack-tickets/state-a01.json', cwd=repo)
+        commit('plant', repo)
+        os.makedirs('.slack-tickets/state-a02.json')
+        if hasattr(os, 'mkfifo'):
+            os.mkfifo('.slack-tickets/state-a03.json')
+        if hasattr(os, 'symlink'):
+            os.symlink(os.path.join(repo, '.slack-tickets', 'state-a00.json'), '.slack-tickets/state-a04.json')
+        self.states(['b00', 'b01'], repo)
+        old, out = self.reopen_with_a_cap_of(2)
+        self.assertEqual(out, f'Reopened {old}.\n')
+        for name in ('b00', 'b01'):
+            self.assertEqual(self.bound(os.path.join(repo, '.slack-tickets', f'state-{name}.json')), {CHANNEL: old})
+        for name in tracked:
+            self.assertEqual(self.bound(os.path.join(repo, '.slack-tickets', f'state-{name}.json')), {CHANNEL: self.at(2)})
+
+    def test_the_cap_still_holds_for_the_states_that_are_written(self):
+        self.states(['a00', 'a01', 'a02'])
+        old, out = self.reopen_with_a_cap_of(2)
+        self.assertEqual(out, f'Reopened {old}.\n' + self.LEFT.format('1 more named state: a02.'))
+
+    def test_a_file_in_other_letter_case_is_the_state_of_the_name_a_caller_gives_it(self):
+        old = self.old_ticket()
+        self.remember_bound(self.at(2), '.slack-tickets/state-Watcher.json')
+        blind = os.path.exists('.slack-tickets/state-watcher.json')
+        self.run_main('--reopen', old)
+        self.assertEqual(self.bound('.slack-tickets/state-Watcher.json'), {CHANNEL: old if blind else self.at(2)})
+
+    def test_one_name_is_looked_at_once(self):
+        self.states(['w'])
+        self.write('.slack-tickets/state-W.json', '{}')
+        if len(os.listdir('.slack-tickets')) == 1:
+            self.skipTest('this file system does not tell letter cases apart')
+        self.assertEqual(self.tickets.state_names(), ['w'])
 
 
 class CheckAndReopenTests(BoundFixture):

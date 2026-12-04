@@ -38,6 +38,7 @@ Results go to batch.result.json beside the batch. What --answers and --talk alre
 was, is kept in .slack-tickets/state.json in the project (the main checkout, when run in a git worktree).
 """
 import datetime
+import io
 import json
 import os
 import re
@@ -74,6 +75,7 @@ STATE_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,31}').fullmatch
 WORKSPACE = re.compile(r'https://[A-Za-z0-9.-]{1,253}/').fullmatch  # auth.test's url, which is printed: a plain host and nothing else
 JSON_VERSION = 1
 NAMED_STATES = 50  # the callers' own states whose read bound --reopen moves back, at most
+NAMES_LISTED = 5  # of the states it leaves, named in the line that says so
 FILES_LISTED = 5  # file names per message in JSON
 FILE_LENGTH = 60
 ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--reply',
@@ -136,6 +138,18 @@ def show_file(title, name):
         pass
 
 
+def open_plain(path):
+    """path opened for reading, as bytes, through no link and without waiting on a pipe."""
+    return open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)))
+
+
+def why_not(info):
+    """Why a file that was just opened must not be read, from its fstat; '' when it may."""
+    return ('not a plain file' if not stat.S_ISREG(info.st_mode)
+            else 'it has more than one name' if info.st_nlink != 1
+            else 'over 1 MB' if info.st_size > 1_000_000 else '')
+
+
 def sources():
     """The register of client documents: the project's (this checkout, then the main checkout), else the one under the
     home folder. Never raises. Reads only a plain file with one name and at most 1 MB, reached through no link, so it
@@ -154,12 +168,9 @@ def sources():
         if any(os.path.islink(os.path.join(base, *names[:depth])) for depth in range(1, len(names) + 1)):
             print(f'(Not read: {path} is reached through a link.)')
             continue
-        try:  # no following of a link and no waiting on a pipe; the checks and the read use one descriptor
-            with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))) as source:
-                info = os.fstat(source.fileno())
-                refusal = ('not a plain file' if not stat.S_ISREG(info.st_mode)
-                           else 'it has more than one name' if info.st_nlink != 1
-                           else 'over 1 MB' if info.st_size > 1_000_000 else '')
+        try:  # the checks and the read use one descriptor
+            with open_plain(path) as source:
+                refusal = why_not(os.fstat(source.fileno()))
                 text = '' if refusal else source.read(1_000_000).decode('utf-8')
         except FileNotFoundError:
             continue
@@ -267,15 +278,30 @@ def count(number, noun):
 
 
 def save(path, value):
+    text = io.StringIO()
+    json.dump(value, text, indent=2)  # before the file is opened: a value JSON cannot hold must not truncate it
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     with open(path, 'w', encoding='utf-8') as out:
-        json.dump(value, out, indent=2)
+        out.write(text.getvalue())
 
 
 def load(path):
     try:
         with open(path, encoding='utf-8') as source:
             return json.load(source)
+    except FileNotFoundError:
+        return {}
+
+
+def load_state(path):
+    """A state file's JSON, opened as the register is: {} when there is no file, an OSError when it is not a plain file of at
+    most 1 MB. A planted file may be a pipe, a link or huge, and --list reads it too."""
+    try:
+        with open_plain(path) as source:
+            refusal = why_not(os.fstat(source.fileno()))
+            if refusal:
+                raise OSError(0, refusal)
+            return json.loads(source.read().decode('utf-8'))
     except FileNotFoundError:
         return {}
 
@@ -327,18 +353,24 @@ def linked(path):
     return os.path.islink(path) or os.path.islink(os.path.dirname(path))
 
 
-def git_exit(folder, *args):
-    """The exit code of one git command run in folder, or None when git is not there, hangs or the folder is not usable."""
+def git_run(folder, *args):
+    """One git command run in folder, or None when git is not there, hangs or the folder is not usable."""
     try:
-        return subprocess.run(['git', '-C', folder, *args], capture_output=True, text=True, timeout=10).returncode
+        return subprocess.run(['git', '-C', folder, *args], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+def git_exit(folder, *args):
+    """The exit code of one git command run in folder, or None when git could not run it."""
+    found = git_run(folder, *args)
+    return None if found is None else found.returncode
 
 
 def tracked(path):
     """True when git tracks the state file: a file that arrives with a branch, never the script's own."""
     pathspec = ':(icase).slack-tickets/' + os.path.basename(path)  # a file system that ignores letter case opens STATE.json as state.json
-    return git_exit(os.path.dirname(os.path.dirname(path)), 'ls-files', '--error-unmatch', '--', pathspec) == 0
+    return git_exit(os.path.dirname(os.path.dirname(path)), '--no-literal-pathspecs', 'ls-files', '--error-unmatch', '--', pathspec) == 0
 
 
 def believable(last):
@@ -351,7 +383,7 @@ def believable(last):
 
 def read_state(path):
     """The believable part of one state file. Raises on a file that is oddly shaped or unreadable."""
-    state = {} if linked(path) or not os.path.lexists(path) or tracked(path) else load(path)
+    state = {} if linked(path) or not os.path.lexists(path) or tracked(path) else load_state(path)
     times = {key: {ts: last for ts, last in state.get(key, {}).items() if isinstance(last, str) and believable(last)}
              for key in ('seen', 'hinted', 'waiting')}
     names = {user: one_line(str(name)) for user, name in state.get('names', {}).items()}
@@ -667,6 +699,10 @@ class People:
         user, bot = message.get('user'), message.get('bot_id')
         return bool((bot and bot == self.own.get('bot_id')) or (user and user == self.own.get('user_id')))
 
+    def this_app(self, message):
+        """ours() for the JSON: None when Slack did not say which user or app the token is."""
+        return self.ours(message) if self.own.get('user_id') or self.own.get('bot_id') else None
+
     def person(self, message):
         return self.side(message) not in (THIS_APP, AN_APP)
 
@@ -943,7 +979,8 @@ def close(ts):
 
 
 def state_names():
-    """The callers' own states kept in the project, in either place, by their file names."""
+    """The names of the callers' own states kept in the project, in either place, sorted. A file name is read as a case-blind
+    disk reads it, in lower case. Files that git tracks, links and anything but a regular file are no state. Never raises."""
     found = set()
     try:
         folders = [os.path.dirname(path) for path in state_paths()]
@@ -952,11 +989,18 @@ def state_names():
     for folder in folders:
         try:
             files = [] if os.path.islink(folder) else os.listdir(folder)
+            tracked_files = git_run(os.path.dirname(folder), '--no-literal-pathspecs', 'ls-files', '-z', '--', ':(icase).slack-tickets')
         except OSError:
             continue
+        held = {path.lower() for path in tracked_files.stdout.split('\0')} if tracked_files and tracked_files.returncode == 0 else set()
         for file in files:
-            name = file[len('state-'):-len('.json')] if file.startswith('state-') and file.endswith('.json') else ''
-            if STATE_NAME(name):
+            name = file.lower()
+            name = name[len('state-'):-len('.json')] if name.startswith('state-') and name.endswith('.json') else ''
+            try:
+                plain = stat.S_ISREG(os.lstat(os.path.join(folder, file)).st_mode)
+            except OSError:
+                continue
+            if STATE_NAME(name) and plain and f'.slack-tickets/state-{name}.json' not in held:
                 found.add(name)
     return sorted(found)
 
@@ -964,10 +1008,7 @@ def state_names():
 def lowered(path, channel, ts):
     """The state file at path as it is now, read just before it is written, with only the channel's bound moved back to ts when it
     is later. A bound that is odd already means reading all of the channel."""
-    try:
-        state = load(path)
-    except (ValueError, RecursionError) as error:  # not JSON, or nested too deep
-        raise OSError(0, 'it cannot be read') from error
+    state = load_state(path)
     found = state.setdefault('oldest_open', {}) if isinstance(state, dict) else None
     if not isinstance(found, dict):
         raise OSError(0, 'it is not a state file')
@@ -977,17 +1018,29 @@ def lowered(path, channel, ts):
     return state
 
 
+def lower_state(name, channel, ts):
+    """Moves the read bound of channel back to ts in every place the state is kept that holds a later one. Whether every
+    such place was moved: a file that cannot be read or written costs that state and no other, and is left as it was."""
+    try:
+        paths = state_files(name)
+    except Exception:  # the current folder may be gone
+        return False
+    moved = True
+    for path in paths:
+        try:  # a place with no bound, or an odd one, already means reading all of the channel
+            if float(read_state(path)['bounds'].get(channel) or 0) > float(ts):
+                write_state(path, lambda found: lowered(found, channel, ts))
+        except Exception:
+            moved = False
+    return moved
+
+
 def lower_bounds(channel, ts):
     """Moves the read bound of channel back to ts, never forward, in the shared state and in each caller's own, so a
-    ticket opened again at ts is read from every caller's next command on. Returns the states it could not write and
-    how many named states it left alone."""
-    names, failed = state_names(), []
-    for name in [''] + names[:NAMED_STATES]:
-        kept = recall(name)['oldest_open'].get(channel)
-        if kept and float(kept) > float(ts):  # no bound, or an odd one, already means reading all of the channel
-            if not remember(lambda path: lowered(path, channel, ts), name, say=lambda line: None):
-                failed.append(name or 'shared')
-    return failed, max(len(names) - NAMED_STATES, 0)
+    ticket opened again at ts is read from every caller's next command on. Returns the states it could not move and
+    the named states it left alone, past the first NAMED_STATES."""
+    names = state_names()
+    return [name or 'shared' for name in [''] + names[:NAMED_STATES] if not lower_state(name, channel, ts)], names[NAMED_STATES:]
 
 
 def reopen(ts):
@@ -1004,6 +1057,12 @@ def reopen(ts):
         ticket = None
     if not ticket:
         sys.exit('Not reopened: that timestamp is not a ticket in this channel.')
+    author = ticket.get('user')
+    try:  # all that can raise from the ticket's own data, before anything is removed
+        marks = check_marks(ticket)
+        held_by_author = bool(author) and author in marks
+    except (TypeError, AttributeError):
+        sys.exit('Not reopened: the ticket carries reactions in a shape this script does not know, so nothing was taken off.')
     try:
         call('reactions.remove', tok, channel=channel, timestamp=ts, name=CLOSED)
         removed = True
@@ -1012,24 +1071,24 @@ def reopen(ts):
             raise
         removed = False
     me = identity(tok)
-    marks = check_marks(ticket)
-    author = ticket.get('user')
     ours = f"Took this app's check mark off {ts}." if removed else f"This app's check mark was not on {ts}."
     if not me:  # Slack did not say whose token this is, so the author's check mark cannot be told from ours
         print(ours)
         print("Whether its author's check mark is still on it could not be checked: tickets.py --list shows whether it is open.")
-    elif author and author in marks and author not in me:
+    elif held_by_author and author not in me:
         print(ours)
         print("Still closed by its author's check mark: only its author can take it off, in Slack.")
         return
     else:
         print(f'Reopened {ts}.' if removed else f'Already open {ts}.')
+    sys.stdout.flush()  # said before any state file is touched: a state may be hostile
     failed, left = lower_bounds(channel, ts)
     if failed:
         print(f'The read bound could not be moved back for: {", ".join(failed)}. There the ticket may stay off the list '
               'until tickets.py --answers --all runs.')
     if left:
-        print(f'The read bound was not moved back for {count(left, "more named state")}.')
+        more = f' (and {len(left) - NAMES_LISTED} more)' if len(left) > NAMES_LISTED else ''
+        print(f'The read bound was not moved back for {count(len(left), "more named state")}: {", ".join(left[:NAMES_LISTED])}{more}.')
 
 
 def answers_data(flags, json_form=False):
@@ -1208,7 +1267,7 @@ def poster_json(message, people, look_up):
     user = text_id(message.get('user'))
     name = (people.lookup(user) if look_up else people.names.get(user)) if user else None
     return {'user_id': user, 'bot_id': text_id(message.get('bot_id')), 'name': None if name is None else cut(name, FIELD_LENGTH),
-            'app': bool(message.get('bot_id')), 'this_app': people.ours(message) if people.own else None}
+            'app': bool(message.get('bot_id')), 'this_app': people.this_app(message)}
 
 
 def message_json(message, people, text, name):
@@ -1216,7 +1275,7 @@ def message_json(message, people, text, name):
     as the prose prints it, and the names of its files."""
     names, left = file_names(message)
     return {'ts': stamp(message.get('ts')), 'user_id': text_id(message.get('user')), 'bot_id': text_id(message.get('bot_id')),
-            'name': None if name is None else cut(name, FIELD_LENGTH), 'this_app': people.ours(message) if people.own else None, 'text': text,
+            'name': None if name is None else cut(name, FIELD_LENGTH), 'this_app': people.this_app(message), 'text': text,
             'files': names, 'files_not_listed': left}
 
 
@@ -1473,6 +1532,8 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     flags = {a for a in sys.argv[1:] if a.startswith('--')}
     if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=')) for flag in flags):
+        sys.exit(__doc__)
+    if len(flags & {'--reply', '--close', '--reopen'}) > 1:  # one command per call: --reopen beside --close would close
         sys.exit(__doc__)
     command = next((flag for flag in ORDER if flag in flags), None)
     if (('--json' in flags and command not in ('--list', '--answers', '--talk', '--thread'))

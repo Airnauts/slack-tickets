@@ -393,6 +393,24 @@ class AnswersJsonTests(JsonTestCase):
             self.assertEqual((ticket_doc['posted_by']['this_app'], ticket_doc['permalink']), (None, None))
             self.assertEqual([m['this_app'] for m in ticket_doc['replies'] + ticket_doc['hints']], [None] * len(ticket_doc['replies'] + ticket_doc['hints']))
 
+    def test_the_own_flags_are_null_when_slack_names_the_workspace_but_not_the_token(self):
+        """auth.test answered, but without a user or a bot id: whether a message is this app's is not known, not no."""
+        partial = {'ok': True, 'team_id': OWN['team_id'], 'url': WORKSPACE}
+        self.fill_channel()
+        self.add(said(ASK, ANN, 'Which export formats?'), ours(at(1)), said(at(2), ANN, 'And CSV?'))
+        self.slack.respond('auth.test', partial)
+        for ticket_doc in self.answers_doc('--all')['tickets']:
+            found = [ticket_doc['posted_by']] + ticket_doc['replies'] + ticket_doc['hints']
+            self.assertEqual({m['this_app'] for m in found}, {None})
+            self.assertTrue(ticket_doc['permalink'])
+        talked = self.document('--talk', '--json', '--all')['threads'][0]
+        self.assertEqual({m['this_app'] for m in [talked['first']] + talked['replies']}, {None})
+        thread = self.document('--thread', ASK, '--json')
+        self.assertEqual({m['this_app'] for m in thread['messages']}, {None})
+        self.stranger_marks_a_ticket()
+        self.slack.respond('auth.test', partial)
+        self.assertEqual(self.document('--list', '--json')['tickets'][0]['posted_by']['this_app'], None)
+
     def test_a_ticket_has_its_address_when_slack_gave_the_workspace(self):
         self.fill_channel()
         self.slack.respond('auth.test', dict(OWN, url=WORKSPACE))

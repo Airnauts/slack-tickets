@@ -9,7 +9,7 @@ import subprocess
 import unittest
 from unittest import mock
 
-from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, TicketsTestCase, clean_git_environment
+from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, TicketsTestCase, clean_git_environment, within
 
 EMPTY = {'names': {}, 'seen': {}, 'hinted': {}, 'waiting': {}, 'oldest_open': {}}
 needs_git = unittest.skipUnless(shutil.which('git'), 'git is not installed')
@@ -382,6 +382,16 @@ class TrackedStateTests(StateTestCase):
         self.assertIn('git would not ignore it', out)
         self.assertFalse(os.path.exists(self.state_file(repo)))
 
+    def test_a_caller_that_asks_git_for_literal_pathspecs_does_not_hide_a_tracked_file(self):
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(repo)
+        make_repo(repo)
+        self.commit_state(repo, json.dumps(self.PLANTED))
+        os.chdir(repo)
+        with mock.patch.dict(os.environ, {'GIT_LITERAL_PATHSPECS': '1'}):
+            self.assertTrue(self.tickets.tracked(self.state_file(repo)))
+            self.assertEqual(self.tickets.recall(), EMPTY)
+
     def test_without_git_on_the_path_saving_and_reading_back_still_work(self):
         plain = os.path.join(self.tmp, 'plain')
         os.makedirs(plain)
@@ -389,6 +399,51 @@ class TrackedStateTests(StateTestCase):
         with mock.patch.dict(os.environ, {'PATH': os.path.join(self.tmp, 'nothing-here')}):
             self.assertEqual(self.remember_quietly(self.FRESH), '')
             self.assertEqual(self.tickets.recall(), self.FRESH)
+
+
+class StateFileDefenceTests(StateTestCase):
+    """A state file is opened as the register is: through no link, without waiting on a pipe, only a plain file of at
+    most 1 MB. --list reads it too and never fails, so what is refused counts as nothing remembered."""
+    BOUND = {'oldest_open': {CHANNEL: '1700000000.000100'}}
+
+    def fresh(self):
+        os.makedirs('.slack-tickets')
+        return os.path.join('.slack-tickets', 'state.json')
+
+    def test_a_named_pipe_in_the_place_of_the_state_is_not_waited_for(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('named pipes are not available here')
+        os.mkfifo(self.fresh())
+        with within(10):
+            self.assertEqual(self.tickets.recall(), EMPTY)
+
+    def test_a_state_over_one_megabyte_is_not_read(self):
+        with open(self.fresh(), 'w', encoding='utf-8') as out:
+            json.dump(dict(self.BOUND, names={'U1': 'x' * 2_000_000}), out)
+        self.assertEqual(self.tickets.recall(), EMPTY)
+
+    def test_a_state_of_exactly_one_megabyte_is_read(self):
+        path = self.fresh()
+        head, tail = '{"names": {"U1": "', '"}}'
+        with open(path, 'w', encoding='utf-8') as out:
+            out.write(head + 'x' * (1_000_000 - len(head) - len(tail)) + tail)
+        self.assertEqual(os.path.getsize(path), 1_000_000)
+        self.assertEqual(len(self.tickets.recall()['names']['U1']), 1_000_000 - len(head) - len(tail))
+
+    def test_a_state_with_a_second_name_is_not_read(self):
+        other = self.write('other.json', json.dumps(self.BOUND))
+        try:
+            os.link(other, self.fresh())
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest('hard links are not available here')
+        self.assertEqual(self.tickets.recall(), EMPTY)
+
+    def test_a_value_json_cannot_hold_leaves_the_file_as_it_was(self):
+        path = self.write('x.json', '{"a": 1}')
+        with self.assertRaises(TypeError):
+            self.tickets.save(path, {'a': {1, 2}})
+        with open(path, encoding='utf-8') as source:
+            self.assertEqual(source.read(), '{"a": 1}')
 
 
 class StatePathOutsideGitTests(StateTestCase):
