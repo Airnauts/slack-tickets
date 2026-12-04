@@ -19,8 +19,13 @@ The examples below are shown wrapped. The real output is one line.
   any other shape is `null`.
 - `this_app` says whether this app's token posted a message. It is `null` when Slack did not say whose token it is.
 - `permalink` is the message's address in Slack. It is `null` when Slack gave no usable workspace address.
-- `--answers` and `--talk` remember what they showed, as the plain forms do. With `--all` or `--peek` they do not. A
-  note about the remembering, such as a folder that could not be written, goes to stderr, never into the document.
+- `--answers` and `--talk` remember what they showed, as the plain forms do. `--peek` remembers nothing. `--all` does
+  not mark replies or threads as shown; `--answers --all` still records where the oldest open ticket is. A note about
+  the remembering, such as a folder that could not be written, goes to stderr, never into the document.
+- `null` means "not known", never "no". Some fields come from a lookup that can fail or that a command does not make:
+  `this_app` and `permalink` from the token's own ids, and a poster's `name` or a message's `name` from the user
+  lookup. `--answers --json` looks up the name of the user behind a ticket an app posted, which the plain form never
+  does; when that lookup fails the name is `null` and the document is still printed.
 - A state of the caller's own (`SLACK_TICKETS_STATE`, or `--state=<name>` with `--list`, `--answers` or `--talk`) is
   named in `state`. It is `null` for the shared one.
 
@@ -40,8 +45,8 @@ A ticket:
 - `closed`: true when a check mark from its author or from this app is on it.
 - `question`, `urgency`, `asked_by`: the ticket's own fields, cut as in `--list`. Urgency without emoji codes. `null`
   when the ticket has no such field.
-- `posted_by`: `user_id`, `bot_id` and `name` (the Slack name, cut to 80 characters), each `null` when there is none,
-  `app` (an app posted it) and `this_app`.
+- `posted_by`: `user_id`, `bot_id` and `name` (the Slack name, cut to 80 characters), each `null` when there is none or,
+  for `name`, when it is not known, `app` (an app posted it) and `this_app`.
 - `reply_count`, `latest_reply` (or `null`), `others_replied` (someone besides its author replied).
 - `news`: someone besides its author replied after what this state last showed. It is `NEW since the last check` in
   `--list`.
@@ -105,8 +110,9 @@ in the channel after an unanswered ticket, each on one line and cut to 200 chara
 `null`), `first` (its first message), `replies` (the newest 3 shown), `earlier_not_shown`, `new_not_shown`,
 `long_thread` (not every new message was read) and `new_read`. Every text is on one line and cut to 400 characters.
 
-The footers are numbers: `older_not_shown` (with `all`), `not_read_yet`, `last_word_outside_or_unknown`,
-`still_waiting`, `left_window` and `left_window_ts` (at most 10).
+The footers are numbers, except `left_window_ts`: `older_not_shown` (with `all`), `not_read_yet`,
+`last_word_outside_or_unknown`, `still_waiting` and `left_window`. `left_window_ts` is a list of at most 10 timestamps,
+those of the threads that `left_window` counts.
 
     {"version": 1, "command": "talk", "channel": "C0000000000", "state": "watcher", "all": false, "peek": false,
      "threads": [{"ts": "1700003000.000100", "permalink": null, "last_word": "outside", "reply_count": 1,

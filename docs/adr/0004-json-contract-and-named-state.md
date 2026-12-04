@@ -20,7 +20,8 @@ type, and another checks that `docs/json.md` names each one.
 
 A caller that checks on its own names a state of its own, with `SLACK_TICKETS_STATE` or `--state=<name>`. It is a
 second file beside the shared one, `.slack-tickets/state-<name>.json`, with everything the shared one holds. A run
-reads and writes only its own state. The name is a short word, never a path.
+reads and writes only its own state; `--thread` and `--reply` take remembered names from it and write none. The name is
+a short word, never a path.
 
 ## Consequences
 

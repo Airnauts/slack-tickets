@@ -181,7 +181,8 @@ with `"version": 1` and the channel. Within a version, fields are only added, so
 know; a change that would break a tool gets a new version. Every text from Slack is cleaned as in the plain output, and
 `--talk` keeps its limits. A command that stops prints `{"version": 1, "command": "...", "error": "..."}` and exits 1;
 `--list --json` always exits 0. Each message says whether this app posted it (`this_app`), and each ticket and thread
-has its `permalink`. `--list` asks Slack for nothing extra, so there `this_app`, the poster's name and `permalink` are
+has its `permalink`. A message lists at most 5 file names, each cut to 60 characters, and `files_not_listed` counts
+the rest. `--list` asks Slack for nothing extra, so there `this_app`, the poster's name and `permalink` are
 normally `null`: take them from `--answers --json`. The fields are in [`docs/json.md`](docs/json.md).
 
 What `--answers` and `--talk` have shown is shared by every session of the project, so one session's check hides news
@@ -189,7 +190,8 @@ from another. A tool that watches the channel keeps its own: set `SLACK_TICKETS_
 session or program starts, or add `--state=<name>` to one command. Do not set it in the project's settings, which every
 session reads. The name is up to 32 lowercase letters, digits and hyphens. That state is
 `.slack-tickets/state-<name>.json`, beside the shared file and kept by the same rules, and it is read and written on
-its own. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`, and the plain `--list` then
+its own. A new state starts with a read of the whole channel, and its first `--answers` shows every reply that is
+there. A state named `watcher`, for example, is `.slack-tickets/state-watcher.json`, and the plain `--list` then
 starts its first line with `Channel <id>, state watcher:`.
 
 A watcher started with `SLACK_TICKETS_STATE=watcher` checks every 30 minutes with:
@@ -197,8 +199,10 @@ A watcher started with `SLACK_TICKETS_STATE=watcher` checks every 30 minutes wit
     python3 skills/ticket/scripts/tickets.py --answers --json
     python3 skills/ticket/scripts/tickets.py --talk --json
 
-When nothing is new, the two make three calls to Slack together. A tool runs them itself as subprocesses, and no
-permission prompt stands in the way. In Claude Code an agent that runs a `--json` form by hand is asked first.
+When nothing is new, the two make three calls to Slack together: one more when a ticket in the read carries a check mark
+from someone other than its author or the app, and one more for every 200 top-level messages since the read began. A
+tool runs them itself as subprocesses, and no permission prompt stands in the way. In Claude Code an agent that runs a
+`--json` form by hand is asked first.
 
 ## Developing
 

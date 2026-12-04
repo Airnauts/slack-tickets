@@ -827,6 +827,12 @@ class ThreadJsonTests(JsonTestCase):
                 self.assertEqual(json.loads(self.run_main(*argv).out)['version'], 1)
 
 
+SECTIONS = {'list': '--list --json', 'answers': '--answers --json', 'talk': '--talk --json', 'thread': '--thread <ts> --json',
+            'error': 'Errors'}
+NOT_FIELDS = {'null', 'true', 'false', 'this app', 'inside', 'outside', 'unknown', 'an app', 'title', 'NEW since the last check',
+              'SLACK_TICKETS_STATE', '""', '"1700000000.000100"', '\\uXXXX'}
+
+
 class DocumentedTests(JsonTestCase):
     """docs/json.md is the contract's other half: it cannot fall behind SCHEMA."""
 
@@ -834,17 +840,62 @@ class DocumentedTests(JsonTestCase):
         with open(os.path.join(ROOT, 'docs', 'json.md'), encoding='utf-8') as source:
             return source.read()
 
+    def sections(self):
+        """The document's parts by the title of their heading."""
+        return {part.split('\n', 1)[0]: part for part in re.split(r'^## ', self.document_text(), flags=re.M)[1:]}
+
     def names(self, schema):
         if isinstance(schema, dict):
             return set(schema).union(*(self.names(part) for part in schema.values()))
         return self.names(schema[0]) if isinstance(schema, list) else set()
 
-    def test_every_field_of_the_contract_is_named_in_the_document(self):
-        text = self.document_text()
+    def split(self, schema, shared, own):
+        """The field names of a schema that belong to a part every command shares, and those of the command itself."""
+        if isinstance(schema, list):
+            self.split(schema[0], shared, own)
+        elif isinstance(schema, dict) and ('app' in schema or 'files' in schema):  # a poster, a message
+            shared.update(schema)
+        elif isinstance(schema, dict) and 'posted_by' in schema:  # a ticket, and what the command adds to it
+            shared.update(TICKET)
+            own.update(set(schema) - set(TICKET))
+            self.split(schema['posted_by'], shared, own)
+            for key in set(schema) - set(TICKET):
+                self.split(schema[key], shared, own)
+        elif isinstance(schema, dict):
+            own.update(schema)
+            for part in schema.values():
+                self.split(part, shared, own)
+
+    def ticked(self, text):
+        return set(re.findall(r'`([^`]+)`', text))
+
+    def test_each_command_names_its_own_fields_and_the_shared_parts_theirs(self):
+        sections, everything = self.sections(), set()
+        shared = set()
         for command, schema in SCHEMA.items():
-            for name in sorted(self.names(schema)):
+            own = set()
+            self.split(schema, shared, own)
+            own -= set(HEAD) if command != 'error' else set()
+            everything |= self.names(schema)
+            for name in sorted(own):
                 with self.subTest(command=command, field=name):
-                    self.assertTrue(f'`{name}`' in text, f'{name} is not named in docs/json.md')
+                    self.assertIn(f'`{name}`', sections[SECTIONS[command]], f'{name} is not named in the {command} section')
+        for name in sorted(shared):
+            with self.subTest(shared=name):
+                self.assertIn(f'`{name}`', sections['Shared parts'], f'{name} is not named in the Shared parts section')
+        for name in sorted(set(HEAD)):
+            with self.subTest(head=name):
+                self.assertIn(f'`{name}`', sections['The rules'])
+
+    def test_no_section_names_a_field_the_contract_does_not_have(self):
+        sections = self.sections()
+        fields = self.names(SCHEMA) | {'ts', 'name'}
+        for title in list(SECTIONS.values()) + ['Shared parts']:
+            for word in sorted(self.ticked(sections[title])):
+                with self.subTest(section=title, word=word):
+                    parts = word.split('.') if re.fullmatch(r'[a-z_]+(\.[a-z_]+)+', word) else [word]
+                    self.assertTrue(word in NOT_FIELDS or word.startswith('--') or all(part in fields for part in parts),
+                                    f'{word} is named in the {title} section and is not a field')
 
     def test_every_example_in_the_document_matches_the_contract(self):
         examples = re.findall(r'(?:^    .*\n)+', self.document_text(), re.M)
