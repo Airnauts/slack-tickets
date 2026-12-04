@@ -622,8 +622,8 @@ def load_image(path):
     kind = IMAGE_KINDS.get(os.path.splitext(path)[1].lower())
     if not kind:
         return 'only a .png, .jpg or .jpeg file can be attached'
-    top = checkout_top()
     try:
+        top = checkout_top()
         if dotted(path, top):
             return DOT_REFUSAL
     except (OSError, ValueError) as error:
