@@ -64,6 +64,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    import fcntl
+except ImportError:  # not a Unix system
+    fcntl = None
+
 KEYCHAIN = 'slack-tickets'
 CLOSED = 'white_check_mark'
 HINTS = 3
@@ -104,10 +109,12 @@ INVISIBLE = re.compile('[\u3164\u115f\u1160\u2800\u034f]').search  # draw nothin
 TIMESTAMP = re.compile(r'[0-9]{10}\.[0-9]{6}').fullmatch
 CHANNEL_ID = re.compile(r'[CG][A-Z0-9]{6,}').fullmatch
 # A work item: a repository's issue or pull request (app#12), or an issue key (ENG-1405). ASCII only, never a path or a URL.
-ROUTE = r'(?:[A-Za-z0-9._-]{1,64}#[1-9][0-9]{0,6}|[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6})'
+ROUTE = r'(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}#[1-9][0-9]{0,6}|[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6})'
 IS_ROUTE = re.compile(ROUTE).fullmatch
 ROUTE_LINE = re.compile(r'(?:\*Tracked in:\*|Tracked in:) (' + ROUTE + ')').fullmatch
 IMAGE_LIMIT = 10_000_000
+PATH_REFUSAL = 'its path is empty or holds a control character'
+DOT_REFUSAL = 'it is in a folder, or has a name, that starts with a dot'
 IMAGE_PARTS = 100_000  # parts (chunks or segments) an image may hold
 IMAGE_KINDS = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG'}
 IMAGE_NAMES = {'PNG': 'image-1.png', 'JPEG': 'image-1.jpg'}
@@ -119,6 +126,7 @@ PNG_BEFORE_DATA = frozenset((b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB'))
 PNG_NAMED = frozenset((b'tEXt', b'zTXt', b'iTXt', b'eXIf', b'tIME', b'iCCP', b'pHYs'))  # named when removed; others are "other"
 PNG_LIMITS = {b'PLTE': 768, b'tRNS': 256, b'gAMA': 4, b'cHRM': 32, b'sRGB': 1}  # bytes of data a kept part may carry
 JPEG_FRAMES = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC9, 0xCA, 0xCB))  # baseline, extended, progressive, lossless; not hierarchical
+JPEG_TABLES, JPEG_TABLE_LIMIT = frozenset((0xDB, 0xC4, 0xCC)), 64  # quantization, Huffman and arithmetic-conditioning tables
 JPEG_KEPT = JPEG_FRAMES | {0xC4, 0xCC, 0xDA, 0xDB, 0xDD}  # Huffman and arithmetic tables, a scan, quantization tables, restarts
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
           'Export it upright, or as a PNG, and attach that')
@@ -264,6 +272,7 @@ class Refused(SystemExit):
 def call(method, tok, read=False, form=False, headers=None, **payload):
     """One Slack call. Reading methods take their arguments in the address, the files methods as a form, other writing ones
     as JSON. headers, when given, is a dict that receives the response's headers, named in lower case."""
+    no_redirects()
     url = f'https://slack.com/api/{method}'
     sent = {'Authorization': f'Bearer {tok}'}
     data = None
@@ -565,20 +574,43 @@ class Turned(ValueError):
     """A JPEG whose Exif says it is stored turned, or whose Exif cannot be read to say it is not."""
 
 
-def dotted(path):
-    """True when a part of path, as written and as it really is, starts with a dot. Inside the current checkout only the
-    parts below its top folder count, so a file in a Claude Code worktree (.claude/worktrees/<name>) can be attached while
-    .git, .claude and .env in it cannot."""
+def checkout_top():
+    """The top folder of the checkout the current folder is in, as git reports it; None when git does not."""
     try:
-        top = os.path.dirname(os.path.dirname(state_paths()[-1]))
+        found = git_run(os.getcwd(), 'rev-parse', '--show-toplevel')
     except OSError:  # the current folder is gone
-        top = None
-    for place, root in ((os.path.abspath(path), top and os.path.abspath(top)), (os.path.realpath(path), top and os.path.realpath(top))):
+        return None
+    top = found.stdout.strip() if found and found.returncode == 0 else ''
+    return os.path.abspath(top) if top else None
+
+
+def dotted(path):
+    """True when a part of path, as written and as it really is, starts with a dot. One prefix is exempt: when git reports
+    the current checkout's top folder as <dir>/.claude/worktrees/<name> (a Claude Code worktree), its .claude and worktrees
+    parts do not count for a file below it, so .git, .claude and .env in the worktree still do."""
+    top = checkout_top()
+    for place, root in ((os.path.abspath(path), top), (os.path.realpath(path), top and os.path.realpath(top))):
+        exempt = set()
         if root and (place + os.sep).startswith(root + os.sep):
-            place = os.path.relpath(place, root)
-        if any(part.startswith('.') for part in place.split(os.sep)):
+            base = root.split(os.sep)
+            if base[-3:-1] == ['.claude', 'worktrees']:
+                exempt = {len(base) - 3, len(base) - 2}
+        if any(part.startswith('.') for number, part in enumerate(place.split(os.sep)) if number not in exempt):
             return True
     return False
+
+
+def descriptor_path(fd):
+    """The path the system gives an open descriptor, or None where it cannot say."""
+    if fcntl and hasattr(fcntl, 'F_GETPATH'):
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b'\0', 1)[0])
+    if os.path.isdir('/proc/self/fd'):
+        return os.readlink(f'/proc/self/fd/{fd}')
+    return None
+
+
+def odd_path(path):
+    return not path or '\n' in path or '\t' in path or clean(path) != path
 
 
 def load_image(path):
@@ -586,21 +618,23 @@ def load_image(path):
     picture. The image as a dict, or a str that says why it is refused. Reads only a plain file of one name and at most
     IMAGE_LIMIT bytes, reached through no link and by no path with a dot part (see dotted()); a JPEG stored turned is
     refused."""
-    if not path or '\n' in path or '\t' in path or clean(path) != path:
-        return 'its path is empty or holds a control character'
+    if odd_path(path):
+        return PATH_REFUSAL
     kind = IMAGE_KINDS.get(os.path.splitext(path)[1].lower())
     if not kind:
         return 'only a .png, .jpg or .jpeg file can be attached'
     try:
         if dotted(path):
-            return 'it is in a folder, or has a name, that starts with a dot'
+            return DOT_REFUSAL
     except (OSError, ValueError) as error:
         return f'its path cannot be read ({type(error).__name__})'
     try:
         with open_plain(path) as source:
             info = os.fstat(source.fileno())
+            real = descriptor_path(source.fileno()) or os.path.realpath(path)
             refusal = ('not a plain file' if not stat.S_ISREG(info.st_mode) else 'it has more than one name' if info.st_nlink != 1
-                       else 'over 10 MB' if info.st_size > IMAGE_LIMIT else 'it is empty' if not info.st_size else '')
+                       else 'over 10 MB' if info.st_size > IMAGE_LIMIT else 'it is empty' if not info.st_size
+                       else PATH_REFUSAL if odd_path(real) else DOT_REFUSAL if dotted(real) else '')
             data = b'' if refusal else source.read(IMAGE_LIMIT + 1)
     except FileNotFoundError:
         return 'there is no such file'
@@ -621,7 +655,7 @@ def load_image(path):
     for name in removed:
         counted[name] = counted.get(name, 0) + 1
     said = [f'{name} {number}' for name, number in counted.items()] + ([f'{after} bytes after its end'] if after else [])
-    return {'kind': kind, 'name': IMAGE_NAMES[kind], 'data': sent, 'read': len(data), 'width': width, 'height': height,
+    return {'kind': kind, 'name': IMAGE_NAMES[kind], 'data': sent, 'real': real, 'read': len(data), 'width': width, 'height': height,
             'removed': ', '.join(said) or 'nothing', 'sha256': hashlib.sha256(sent).hexdigest()}
 
 
@@ -659,7 +693,7 @@ def strip_png(data):
     width, height = int.from_bytes(head[8:12], 'big'), int.from_bytes(head[12:16], 'big')
     if not (0 < width < 2 ** 31 and 0 < height < 2 ** 31) or head[17] not in (0, 2, 3, 4, 6) or head[18:20] != b'\x00\x00' or head[20] > 1:
         raise ValueError('its header is not one a PNG can have')
-    if any(names.count(name) > 1 for name in (b'IHDR', b'PLTE', b'IEND')) or parts[-1][1] != PNG_END:
+    if any(names.count(name) > 1 for name in (b'IHDR', b'IEND') + tuple(PNG_BEFORE_DATA)) or parts[-1][1] != PNG_END:
         raise ValueError('it holds a part twice that a PNG holds once')
     if any(name not in PNG_KEPT and name[:1].isupper() for name in names):
         raise ValueError('it holds a part this script does not know and that is needed to show it')
@@ -746,6 +780,8 @@ def strip_jpeg(data):
     its Exif says it is stored turned: without Exif it would show sideways."""
     parts, after = jpeg_parts(data)
     markers = [marker for marker, _ in parts]
+    if sum(marker in JPEG_TABLES for marker in markers) > JPEG_TABLE_LIMIT:
+        raise ValueError('it has too many parts')
     frames = [at for at, marker in enumerate(markers) if marker in JPEG_FRAMES]
     if len(frames) != 1 or 0xDA not in markers or markers.index(0xDA) < frames[0] or len(parts[frames[0]][1]) < 10:
         raise ValueError('it does not have one frame header before its picture data')
@@ -773,9 +809,10 @@ def strip_image(kind, data):
     return out, width, height, removed, after
 
 
-def image_lines(image, given):
-    """Facts about an image for a dry run, never its content."""
-    return [f'File: {given}', f'Type: {image["kind"]}, {image["width"]} x {image["height"]} pixels, {image["read"]} bytes as read',
+def image_lines(image, given, shown=None):
+    """Facts about an image for a dry run, never its content. shown is given with a note, when it has one."""
+    named = f'File: {shown or given}' + (f' (the file is {image["real"]})' if image['real'] != given else '')
+    return [named, f'Type: {image["kind"]}, {image["width"]} x {image["height"]} pixels, {image["read"]} bytes as read',
             f'Removed: {image["removed"]}', f'Posted as: {image["name"]}, {len(image["data"])} bytes, sha256 {image["sha256"][:12]}']
 
 
@@ -814,6 +851,11 @@ class Stay(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def no_redirects():
+    """Makes every urlopen call, so every Slack call, follow no redirect: the token goes only to the address the script names."""
+    urllib.request.install_opener(urllib.request.build_opener(Stay))
 
 
 def open_upload(request):
@@ -870,7 +912,7 @@ def details_text(t):
 def problems(tickets):
     found = []
     ids = [t.get('id') for t in tickets]
-    if len(ids) != len(set(ids)) or not all(ids):
+    if not all(isinstance(i, str) and i for i in ids) or len(ids) != len(set(ids)):
         found.append('every ticket needs its own id')
     for t in tickets:
         top, details = t.get('top', ''), t.get('details', '')
@@ -897,20 +939,39 @@ def problems(tickets):
 
 def mark(state, attach):
     """The dry run's word for where a ticket stands, from what the result file holds."""
+    top = f'top posted at {state["ts"]}' if 'ts' in state else ''
     if not state.get('details_ts'):
-        return 'to post'
+        return f'{top}; to post: Details' + (', image' if attach and 'file_share' not in state else '') if top else 'to post'
     if not attach or state.get('file_share') == 'done':
         return 'already posted'
-    return 'posted, image to attach' if 'file_share' not in state else 'posted, image not attached: drag it in by hand'
+    return 'posted, image to attach' + (f'; {top}' if top else '') if 'file_share' not in state else 'posted, image not attached: drag it in by hand'
 
 
-def not_attached(name, state):
+def not_attached(name, state, link):
     """The line for a ticket whose image is not known to be in its thread."""
-    where = state.get('link') or 'its thread'
+    where = link or 'its thread'
     if state.get('file_share') == 'refused':
         return f'{name}: the image was not attached ({refusal(state.get("file_error"))}). The text is posted. Drag the file into the thread by hand: {where}'
     return (f'{name}: it is not known whether the image is in the thread: Slack did not confirm it. Look at {where}, and drag the file '
             'in by hand if it is missing. This batch never shares it again.')
+
+
+def trusted(record, channel):
+    """True when a result file's record is one this run may act on: a dict whose channel, when it has one, is this run's, and
+    whose timestamps, when it has them, are timestamps."""
+    return (isinstance(record, dict) and ('channel' not in record or record['channel'] == channel)
+            and all(key not in record or (isinstance(record[key], str) and bool(TIMESTAMP(record[key]))) for key in ('ts', 'details_ts')))
+
+
+def own_link(link, channel):
+    """True for a link to a message of this channel on a slack.com workspace: the only kind the result file may make the script print."""
+    return isinstance(link, str) and bool(re.fullmatch(
+        r'https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.slack\.com/archives/' + channel + r'/p[0-9]+(?:\?[A-Za-z0-9._~%/+=:,;@&-]*)?', link))
+
+
+def recorded(state):
+    """What a result file records of a ticket that changes what a post does, for the post code."""
+    return [state.get('ts'), bool(state.get('details_ts')), 'file_share' in state, state.get('file_share')]
 
 
 def post(path, flags):
@@ -933,18 +994,25 @@ def post(path, flags):
                 images[t['id']] = found
     if refused:
         sys.exit('Not posted:\n  ' + '\n  '.join(refused))
-    code = post_code(['batch', channel, [[t['id'], t['top'], details_text(t)] + ([images[t['id']]['name'], images[t['id']]['sha256']]
-                                          if t['id'] in images else [None, None]) for t in tickets]]) if images else None
-    check_code(flags, code, 'batch')
     result_path = path[:-5] + '.result.json' if path.endswith('.json') else path + '.result.json'
     done = load(result_path)
+    stale = [t['id'] for t in tickets if not isinstance(done, dict) or (t['id'] in done and not trusted(done[t['id']], channel))]
+    if stale:
+        who = f'a record for {cut(one_line(stale[0]), 60)}' if len(stale) == 1 else f'{len(stale)} records'
+        sys.exit(f'Not posted: {one_line(result_path)} holds {who} that this run cannot trust (another channel, or a timestamp that is not one). '
+                 'Move that file away to post the batch from the start.')
+    code = post_code(['batch', channel, [[t['id'], t['top'], details_text(t)]
+                                          + ([images[t['id']]['name'], images[t['id']]['sha256']] if t['id'] in images else [None, None])
+                                          + recorded(done.get(t['id'], {})) for t in tickets]]) if images else None
+    check_code(flags, code, 'batch')
 
     if '--post' not in flags:
         for t in tickets:
             print(f'--- {t["id"]} ({mark(done.get(t["id"], {}), t.get("attach"))})\n{t["top"]}\n  [thread]\n{details_text(t)}\n')
             if t['id'] in images:
-                shown = t['attach'] if os.path.isabs(t['attach']) else f"{t['attach']} (from the batch's folder: {os.path.join(folder, t['attach'])})"
-                print('  [image, in the thread after the Details]\n' + '\n'.join(image_lines(images[t['id']], shown)) + '\n')
+                joined = os.path.join(folder, t['attach'])
+                shown = t['attach'] if os.path.isabs(t['attach']) else f"{t['attach']} (from the batch's folder: {joined})"
+                print('  [image, in the thread after the Details]\n' + '\n'.join(image_lines(images[t['id']], joined, shown)) + '\n')
         if images:
             print(f'Post code: {code}\nDry run: {count(len(tickets), "ticket")} and {count(len(images), "image")} for {channel}, '
                   f'nothing posted. Add --post --code={code} to post.')
@@ -987,13 +1055,15 @@ def post(path, flags):
                          'Run the batch again: it posts only what is missing, never this image again, and says where to look.')
             save(result_path, done)
             time.sleep(1.2)
-        if not state.get('link'):
-            state['link'] = call('chat.getPermalink', tok, read=True, channel=where, message_ts=state['ts']).get('permalink')
+        if state.get('link'):  # read from the file: printed only when it is a link to this channel
+            link = state['link'] if own_link(state['link'], channel) else f'the thread of {state["ts"]}'
+        else:
+            link = state['link'] = call('chat.getPermalink', tok, read=True, channel=where, message_ts=state['ts']).get('permalink')
             save(result_path, done)
-        print(f'{t["id"]}: {state.get("link")}')
+        print(f'{t["id"]}: {link}')
         if image and state.get('file_share') != 'done':
             missing += 1
-            print(not_attached(t['id'], state))
+            print(not_attached(t['id'], state, link))
     print(f'Posted {count(len(tickets), "ticket")}. Results: {result_path}')
     if missing:
         sys.stdout.flush()
@@ -1405,7 +1475,7 @@ def route_of(ticket, thread):
     if details is None:
         return None
     last = clean(details.get('text') or '').rstrip().rsplit('\n', 1)[-1]
-    found = ROUTE_LINE(re.sub(r'<[^>|]*\|([^>]*)>', r'\1', last).strip())
+    found = ROUTE_LINE(re.sub(r'<[^>|]*\|([^>]*)>', r'\1', last))
     return found.group(1) if found else None
 
 

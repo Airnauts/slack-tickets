@@ -2,6 +2,7 @@
 and the dry runs with their post code. Every image is assembled from bytes here, and nothing is uploaded: the upload flow
 is in test_upload.py. Nothing here reaches Slack, and a refusal makes no Slack call."""
 import binascii
+import fcntl
 import hashlib
 import os
 import re
@@ -10,13 +11,16 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 
 from helpers import CHANNEL, TicketsTestCase, tickets, within
-from test_list_answers import T1, US, SlackTestCase, lines_of, ticket, top
-from test_state import make_repo, needs_git
+from test_list_answers import T1, T2, T3, US, SlackTestCase, lines_of, ticket, top
+from test_state import git, make_repo, needs_git
 
 SIGNATURE, PNG_END = tickets.PNG_SIGNATURE, tickets.PNG_END
 DOT = 'it is in a folder, or has a name, that starts with a dot'
+TWICE = 'it holds a part twice that a PNG holds once'
+MANY = 'it has too many parts'
 PATH = 'its path is empty or holds a control character'
 KIND = 'only a .png, .jpg or .jpeg file can be attached'
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
@@ -212,9 +216,11 @@ class DotFolderTests(AttachTestCase):
         self.accepted(os.path.join('..', os.path.basename(self.tmp), 'shot.png'))
         self.accepted(os.path.join('.', 'sub', '..', 'shot.png'))
 
+    @needs_git
     def test_a_checkout_that_is_itself_in_a_dot_folder_can_attach_what_is_below_its_top(self):
         worktree = os.path.join(self.tmp, '.claude', 'worktrees', 'w1')
         os.makedirs(worktree)
+        make_repo(worktree)
         os.chdir(worktree)
         data = ImageBytes.png()[0]
         self.accepted(self.save('.claude/worktrees/w1/shots/a.png', data))
@@ -259,6 +265,87 @@ class DotFolderTests(AttachTestCase):
         data = ImageBytes.png()[0]
         self.refused(self.save('.claude/worktrees/other/a.png', data), DOT)
         self.refused(self.save('.git/a.png', data), DOT)
+
+    @needs_git
+    def test_a_project_below_a_dot_folder_attaches_nothing(self):
+        for parent in ('.config', '.hidden/deeper'):
+            with self.subTest(parent=parent):
+                repo = os.path.join(self.tmp, parent, 'tool')
+                os.makedirs(repo)
+                make_repo(repo)
+                os.chdir(repo)
+                self.refused(self.save(f'{parent}/tool/shots/a.png', ImageBytes.png()[0]), DOT)
+
+    def test_a_current_folder_with_a_dot_name_and_no_git_attaches_nothing(self):
+        folder = os.path.join(self.tmp, '.secret')
+        os.makedirs(folder)
+        os.chdir(folder)
+        self.refused(self.save('.secret/a.png', ImageBytes.png()[0]), DOT)
+        self.refused(self.save('.secret/sub/a.png', ImageBytes.png()[0]), DOT)
+
+    @needs_git
+    def test_a_real_worktree_attaches_below_its_top_and_nothing_else_of_the_dot_folders_around_it(self):
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(repo)
+        make_repo(repo)
+        worktree = os.path.join(repo, '.claude', 'worktrees', 'w1')
+        git('worktree', 'add', '-q', worktree, cwd=repo)
+        os.chdir(worktree)
+        data = ImageBytes.png()[0]
+        self.accepted(self.save('repo/.claude/worktrees/w1/shots/a.png', data))
+        self.refused(os.path.join(worktree, '.git', 'a.png'), DOT)
+        for name in ('.env/a.png', '.claude/a.png', 'shots/.a.png', '../../a.png', '../../worktrees/other/a.png', '../a.png'):
+            with self.subTest(name=name):
+                self.refused(self.save(f'repo/.claude/worktrees/w1/{name}', data), DOT)
+        self.refused(self.save('repo/.claude/a.png', data), DOT)
+        self.refused(self.save('repo/.claude/worktrees/other/a.png', data), DOT)
+
+    @needs_git
+    def test_only_a_claude_worktree_prefix_is_exempt_and_only_below_a_path_without_dots(self):
+        data = ImageBytes.png()[0]
+        for parent, accepted in (('.hidden/repo', False), ('repo', True)):
+            with self.subTest(parent=parent):
+                worktree = os.path.join(self.tmp, parent, '.claude', 'worktrees', 'w1')
+                os.makedirs(worktree)
+                make_repo(worktree)
+                os.chdir(worktree)
+                path = self.save(f'{parent}/.claude/worktrees/w1/a.png', data)
+                if accepted:
+                    self.accepted(path)
+                else:
+                    self.refused(path, DOT)
+        other = os.path.join(self.tmp, 'repo2', '.work', 'trees', 'w1')
+        os.makedirs(other)
+        make_repo(other)
+        os.chdir(other)
+        self.refused(self.save('repo2/.work/trees/w1/a.png', data), DOT)
+        named = os.path.join(self.tmp, 'repo3', '.claude', 'worktrees', '.w1')
+        os.makedirs(named)
+        make_repo(named)
+        os.chdir(named)
+        self.refused(self.save('repo3/.claude/worktrees/.w1/a.png', data), DOT)
+
+    @unittest.skipUnless(hasattr(fcntl, 'F_GETPATH') or os.path.isdir('/proc/self/fd'), 'the system cannot name an open descriptor')
+    def test_the_rule_is_applied_to_the_file_that_was_opened_not_only_to_the_path_that_was_checked(self):
+        data = ImageBytes.png()[0]
+        real = self.tickets.open_plain
+        for name in ('.secret', 'bad\x1bdir'):
+            with self.subTest(name=name):
+                self.save(f'{name}/shot.png', data)
+                self.save('pics/shot.png', data)
+
+                def swapped(path, name=name):
+                    shutil.rmtree(os.path.join(self.tmp, 'pics'))
+                    os.symlink(name, os.path.join(self.tmp, 'pics'))
+                    return real(path)
+                with mock.patch.object(self.tickets, 'open_plain', swapped):
+                    self.refused(os.path.join(self.tmp, 'pics', 'shot.png'), DOT if name == '.secret' else PATH)
+                os.unlink(os.path.join(self.tmp, 'pics'))
+
+    def test_a_linked_folder_into_a_folder_with_a_control_character_is_refused(self):
+        self.save('bad\x1bdir/shot.png', ImageBytes.png()[0])
+        os.symlink('bad\x1bdir', os.path.join(self.tmp, 'pics'))
+        self.refused(os.path.join(self.tmp, 'pics', 'shot.png'), PATH)
 
     def save_in(self, folder, name, data):
         path = os.path.join(folder, name)
@@ -337,6 +424,13 @@ class PngTests(AttachTestCase):
         }
         for name, (data, reason) in cases.items():
             self.bad_data(name, data, reason)
+
+    def test_a_png_holds_each_optional_part_at_most_once(self):
+        bodies = {b'tRNS': b'\x00', b'gAMA': b'\x00\x00\xb1\x8f', b'cHRM': b'\x00' * 32, b'sRGB': b'\x00', b'PLTE': b'\x00\x00\x00'}
+        for name, body in bodies.items():
+            self.bad_data(f'twice-{name.decode()}', ImageBytes.png(extra=[chunk(name, body)] * 2)[0], TWICE)
+        self.bad_data('a-thousand', ImageBytes.png(extra=[chunk(b'tRNS', b'\x00')] * 1000)[0], TWICE)
+        self.accepted(self.save('each-once.png', ImageBytes.png(extra=[chunk(name, body) for name, body in bodies.items() if name != b'PLTE'])[0]))
 
     def test_a_png_of_a_hundred_thousand_tiny_parts_is_refused_not_read(self):
         data, ihdr, idat = ImageBytes.png(extra=[chunk(b'tEXt', b'a\x00')] * 100_000)
@@ -420,6 +514,15 @@ class JpegTests(AttachTestCase):
         }
         for name, (data, reason) in cases.items():
             self.bad_data(name, data, reason, kind='JPEG')
+
+    def test_a_jpeg_holds_at_most_64_table_parts(self):
+        tables = {'DQT': seg(0xDB, b'\x00' + bytes([1] * 64)), 'DAC': seg(0xCC, b'\x00\x00'), 'DHT': ImageBytes.DHT_DC}
+        for name, table in tables.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.tickets.load_image(self.save('sixty-four.jpg', ImageBytes.jpeg(extra=table * 61)))['kind'], 'JPEG')
+                self.bad_data(f'sixty-five-{name}', ImageBytes.jpeg(extra=table * 62), MANY, kind='JPEG')
+        mixed = tables['DQT'] * 30 + tables['DAC'] * 30 + tables['DHT'] * 2
+        self.bad_data('sixty-five-mixed', ImageBytes.jpeg(extra=mixed), MANY, kind='JPEG')
 
     def test_a_jpeg_of_a_hundred_thousand_tiny_parts_is_refused(self):
         self.bad_data('many', ImageBytes.jpeg(extra=seg(0xFE, b'') * 100_001), 'it has too many parts', kind='JPEG')
@@ -601,10 +704,34 @@ class DryRunTests(AttachTestCase):
         self.assertEqual(self.tickets.problems([dict(good, attach=None)]), [])
         self.assertEqual(self.tickets.problems([dict(good, attach='a.png')]), [])
 
+    def test_the_file_line_names_the_real_file_when_it_differs_from_the_path_given(self):
+        real = self.save('real/shot.png', ImageBytes.png()[0])
+        os.symlink(os.path.join(self.tmp, 'real'), os.path.join(self.tmp, 'pics'))
+        linked = os.path.join(self.tmp, 'pics', 'shot.png')
+        self.ready()
+        for given in (os.path.join('real', 'shot.png'), os.path.join('real', '..', 'real', 'shot.png'), linked):
+            with self.subTest(given=given):
+                self.assertEqual(self.facts(self.attach(given).out)[0], f'File: {given} (the file is {real})')
+        self.assertEqual(self.facts(self.attach(real).out)[0], f'File: {real}')
+
+    def test_a_batch_dry_run_names_the_real_file_beside_the_joined_path(self):
+        real = self.save('work/real/shot.png', ImageBytes.png()[0])
+        os.symlink(os.path.join(self.tmp, 'work', 'real'), os.path.join(self.tmp, 'work', 'pics'))
+        folder = os.path.join(self.tmp, 'work')
+        for given in ('pics/shot.png', 'real/../real/shot.png'):
+            with self.subTest(given=given):
+                out = self.run_main(self.batch(folder='work', attach=given)).out
+                self.assertIn(f"\nFile: {given} (from the batch's folder: {os.path.join(folder, given)}) (the file is {real})\n", out)
+        out = self.run_main(self.batch(folder='work', attach='real/shot.png')).out
+        self.assertIn(f"\nFile: real/shot.png (from the batch's folder: {real})\n", out)
+        out = self.run_main(self.batch(folder='work', attach=real)).out
+        self.assertIn(f'\nFile: {real}\n', out)
+
     def test_the_dry_run_marks_what_is_posted_and_what_is_left(self):
         path = self.save('shot.png', ImageBytes.png()[0])
         batch = self.batch(attach=path)
-        marks = {'nothing': ({}, 'to post'), 'text only': ({'ts': T1, 'details_ts': T1}, 'posted, image to attach'),
+        marks = {'nothing': ({}, 'to post'), 'top only': ({'ts': T1}, f'top posted at {T1}; to post: Details, image'),
+                 'text only': ({'ts': T1, 'details_ts': T1}, f'posted, image to attach; top posted at {T1}'),
                  'shared': ({'ts': T1, 'details_ts': T1, 'file_share': 'done'}, 'already posted'),
                  'trying': ({'ts': T1, 'details_ts': T1, 'file_share': 'trying'}, 'posted, image not attached: drag it in by hand'),
                  'refused': ({'ts': T1, 'details_ts': T1, 'file_share': 'refused'}, 'posted, image not attached: drag it in by hand')}
@@ -647,6 +774,23 @@ class PostCodeTests(AttachTestCase):
         self.assertNotEqual(code(details='y'), base)
         self.assertNotEqual(code(top=top('Other?')), base)
         self.assertNotEqual(code(id='b'), base)
+
+    def test_the_code_follows_what_the_result_file_records(self):
+        path = self.save('shot.png', ImageBytes.png()[0])
+        batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
+
+        def code(record):
+            self.write_json('batch.result.json', {'a': record} if record is not None else {})
+            return self.code_of(self.run_main(batch).out)
+        records = {'nothing': None, 'a top': {'ts': T1}, 'another top': {'ts': T3}, 'both texts': {'ts': T1, 'details_ts': T2},
+                   'trying': {'ts': T1, 'details_ts': T2, 'file_share': 'trying'},
+                   'refused': {'ts': T1, 'details_ts': T2, 'file_share': 'refused'},
+                   'done': {'ts': T1, 'details_ts': T2, 'file_share': 'done'}, 'null': {'ts': T1, 'details_ts': T2, 'file_share': None}}
+        codes = {why: code(record) for why, record in records.items()}
+        self.assertEqual(len(set(codes.values())), len(records), codes)
+        self.assertEqual(code(records['both texts']), codes['both texts'])
+        self.assertEqual(code({'ts': T1, 'details_ts': T3}), codes['both texts'])
+        self.assertEqual(code({'ts': T1, 'channel': CHANNEL}), codes['a top'])
 
     def test_the_code_does_not_move_with_the_path_the_image_is_named_by(self):
         code = self.dry()[0]

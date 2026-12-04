@@ -8,7 +8,7 @@ import re
 import sys
 import unittest
 
-from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, TicketsTestCase
+from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, THIRD_CHANNEL, TicketsTestCase
 
 BOT = 'U0000000001'
 ANN = 'U0000000002'
@@ -508,7 +508,8 @@ class AnswersTests(SlackTestCase):
     def test_a_route_line_with_more_words_or_an_invalid_route_is_no_route(self):
         for line in ('*Tracked in:* app#12 please', '*Tracked in:* eng-9', '*Tracked in:* ', 'Tracked in app#12', '*Tracked in:*  app#12',
                      '*Tracked in:* app#12 and app#13', '*Tracked in:* https://github.com/acme/app/pull/12', 'See *Tracked in:* app#12',
-                     '*Tracked in:* app #1', '*Tracked in:* app\u200b#1'):
+                     '*Tracked in:* app #1', '*Tracked in:* app\u200b#1', ' *Tracked in:* app#12', '\t*Tracked in:* app#12',
+                     '\u00a0Tracked in: app#12', '\u200b*Tracked in:* app#12', '  Tracked in: ENG-1', '*Tracked in:* --x#1'):
             with self.subTest(line=line):
                 self.assertNotIn(' | route', self.with_details(f'*Details*\nWhat led.\n{line}'))
         self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
@@ -987,7 +988,8 @@ class PostTests(SlackTestCase):
         self.write_json('batch.result.json', {'ship-friday': {'ts': T1, 'details_ts': T2}, 'wording': {'ts': T3}})
         out = self.run_main(path).out
         self.assertIn('--- ship-friday (already posted)', out)
-        self.assertIn('--- wording (to post)', out)
+        self.assertIn(f'--- wording (top posted at {T3}; to post: Details)', out)
+        self.assertIn('--- ship-friday (already posted)', out)
 
     def test_problems_names_each_refusal(self):
         good = {'id': 'a', 'top': top(), 'details': 'Some details'}
@@ -1081,6 +1083,7 @@ class PostTests(SlackTestCase):
         self.assertEqual(lines_of(result.out)[-1], f'Posted 2 tickets. Results: {os.path.join(self.tmp, "batch.result.json")}')
 
     def test_a_second_run_posts_nothing_again(self):
+        self.set_channel(OTHER_CHANNEL)
         self.fake_post()
         path = self.batch()
         self.run_main(path, '--post')
@@ -1091,6 +1094,7 @@ class PostTests(SlackTestCase):
         self.assertIn('Posted 2 tickets.', result.out)
 
     def test_a_run_that_stopped_halfway_posts_only_what_is_missing(self):
+        self.set_channel(OTHER_CHANNEL)
         self.fake_post()
         path = self.batch()
         self.write_json('batch.result.json', {
@@ -1123,16 +1127,77 @@ class PostTests(SlackTestCase):
         self.assertEqual(self.read_json('batch.result.json'), {'ship-friday': {'ts': '1700000001.000100', 'channel': CHANNEL}})
 
 
+    def test_problems_wants_every_id_to_be_a_non_empty_string(self):
+        good = {'top': top(), 'details': 'x'}
+        for odd in (7, 1.5, True, ['a'], {'a': 1}, '', None):
+            with self.subTest(id=odd):
+                self.assertIn('every ticket needs its own id', self.tickets.problems([dict(good, id=odd), dict(good, id='b')]))
+        self.assertIn('every ticket needs its own id', self.tickets.problems([dict(good, id=7), dict(good, id='7')]))
+
+    def test_a_recorded_channel_other_than_this_runs_stops_the_run_before_any_call(self):
+        path = self.batch()
+        result = os.path.join(self.tmp, 'batch.result.json')
+
+        def refusal(who):
+            return (f'Not posted: {result} holds {who} that this run cannot trust (another channel, or a timestamp that is not one). '
+                    'Move that file away to post the batch from the start.')
+        planted = {'another channel': {'ts': T1, 'channel': THIRD_CHANNEL}, 'a channel that is a list': {'ts': T1, 'channel': [CHANNEL]},
+                   'a channel that is a number': {'ts': T1, 'channel': 7}, 'a channel that is null': {'ts': T1, 'channel': None},
+                   'a ts that is not one': {'ts': 'x'}, 'a ts that is a number': {'ts': 1700000000.0001},
+                   'a ts that is empty': {'ts': ''}, 'a ts that is null': {'ts': None}, 'a ts that is a list': {'ts': [T1]},
+                   'a details_ts that is not one': {'ts': T1, 'details_ts': '1700000000'},
+                   'a details_ts with a newline': {'ts': T1, 'details_ts': T2 + '\n'},
+                   'a details_ts that is a number': {'ts': T1, 'details_ts': 5}, 'a record that is a list': [T1],
+                   'a record that is text': T1, 'a record that is null': None}
+        for why, record in planted.items():
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    self.write_json('batch.result.json', {'ship-friday': record})
+                    outcome = self.run_main(path, *flags)
+                    self.assertEqual((outcome.code, outcome.out), (refusal('a record for ship-friday'), ''))
+                    self.assertEqual(self.slack.calls, [])
+                    self.assertEqual(self.read_json('batch.result.json'), {'ship-friday': record})
+
+    def test_a_result_file_that_is_not_an_object_stops_the_run_the_same_way(self):
+        path = self.batch([{'id': 'a', 'top': top(), 'details': 'x'}])
+        for text in ('[]', '"x"', '5', 'null'):
+            with self.subTest(text=text):
+                self.write('batch.result.json', text)
+                outcome = self.run_main(path, '--post')
+                self.assertTrue(outcome.code.startswith('Not posted: ') and ' holds a record for a that this run cannot trust' in outcome.code,
+                                outcome.code)
+                self.assertEqual(self.slack.calls, [])
+
+    def test_the_refusal_prints_one_cleaned_line_and_counts_when_there_are_several_records(self):
+        path = self.batch([{'id': 'a\x1b[31m\nb', 'top': top(), 'details': 'x'}, {'id': 'c', 'top': top('Next?'), 'details': 'x'}])
+        self.write_json('batch.result.json', {'a\x1b[31m\nb': {'ts': 'x'}, 'c': {'ts': T1}})
+        code = self.run_main(path, '--post').code
+        self.assertNotRegex(code, '[\x1b\n]')
+        self.assertIn(' holds a record for a [31m b that this run cannot trust ', code)
+        self.write_json('batch.result.json', {'a\x1b[31m\nb': {'ts': 'x'}, 'c': {'ts': 'y'}})
+        code = self.run_main(path, '--post').code
+        self.assertNotRegex(code, '[\x1b\n]')
+        self.assertIn(' holds 2 records that this run cannot trust ', code)
+        self.assertEqual(self.slack.calls, [])
+
+    def test_a_record_with_this_runs_channel_and_a_real_timestamp_is_trusted(self):
+        self.fake_post()
+        path = self.batch()
+        self.write_json('batch.result.json', {'ship-friday': {'ts': T1, 'channel': CHANNEL, 'details_ts': T2, 'link': 'https://acme.slack.com/archives/C0000000000/p1700000000000100'}})
+        self.assertIsNone(self.run_main(path, '--post').code)
+        self.assertEqual(self.slack.made('chat.postMessage')[0]['channel'], CHANNEL)
+
     def route_problems(self, route):
         return self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'Some details', 'route': route}])
 
     def test_a_route_is_valid_only_in_its_two_forms(self):
         good = ['app#12', 'slack-tickets#882', 'a.b_c-d#1', 'x' * 64 + '#1', 'app#9999999', 'ENG-1405', 'AB-1', 'A1-2',
-                'ABCDEFGHIJ-1', '.github#3']
+                'ABCDEFGHIJ-1', 'a#1', '9app#1', 'socket.io#5', 'a' + '-' * 63 + '#1']
         bad = ['x' * 65 + '#1', '#12', 'app#', 'app 12', 'app#12 ', ' app#12', 'app#12\n', 'eng-1405', 'E-1', '1ENG-2',
                'ABCDEFGHIJK-1', 'ENG-1405x', 'app#12345678', 'https://github.com/acme/app/pull/12', 'acme/app#12',
                '<@U0000000001>', 'app#\uff11\uff12', '\uff25NG-1', 'app#12\u200b', 'ENG\u20101405', '', 'app#1#2', '12',
-               ['app#1'], 'app#0', 'app#007', 'ENG-0', 'ENG-01', 12, True]
+               ['app#1'], 'app#0', 'app#007', 'ENG-0', 'ENG-01', 12, True, '.github#3', '--post#1', '-x#1', '..#1', '.#1', '_x#1',
+               '-#1', '.hidden#1']
         for route in good:
             with self.subTest(good=route):
                 self.assertEqual(self.route_problems(route), [])

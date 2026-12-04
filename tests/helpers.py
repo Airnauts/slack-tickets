@@ -76,6 +76,7 @@ def load_script():
 
 tickets = load_script()
 REAL_CALL, REAL_OPEN_UPLOAD, REAL_OPENER_OPEN = tickets.call, tickets.open_upload, urllib.request.OpenerDirector.open
+REAL_URLOPEN = urllib.request.urlopen
 
 
 def clean_git_environment(ceiling):
