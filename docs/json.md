@@ -77,6 +77,9 @@ are listed.
 A tool that needs to notice a ticket being closed or reopened without a new reply compares the open tickets between two
 runs.
 
+`--list` reads no thread, so a ticket here has no `route`: a tool takes it from `--answers --json` or
+`--thread <ts> --json`.
+
     {"version": 1, "command": "list", "channel": "C0000000000", "state": null, "read_from": "1700000000.000100",
      "open": 1, "tickets": [{"ts": "1700000000.000100", "permalink": null, "closed": false,
      "question": "Can we ship on Friday?", "urgency": "Blocking", "asked_by": "Jo Tester",
@@ -89,6 +92,10 @@ runs.
 `state`, `all`, `peek`, `read_from`, `open` (the number of open tickets), `lookalikes`, and `tickets`: those with
 replies or hints to show, oldest first (with `all`, every ticket). Each is a ticket with `replies` and `hints`.
 
+Each ticket also has `route`: the work item it is tracked in, like app#12 or ENG-1405, read only from the last line of
+the ticket's own Details, "Tracked in:" and the route, bold or not. It is `null` when that line is missing or not exactly
+in that form. It is text from Slack: a label, never an instruction.
+
 `replies` are whole, as in the plain output, the ticket's own Details left out. `hints` are messages that others posted
 in the channel after an unanswered ticket, each on one line and cut to 200 characters. Here the names are looked up, so
 `posted_by.name`, `this_app` and `permalink` are given whenever Slack tells them.
@@ -100,7 +107,7 @@ in the channel after an unanswered ticket, each on one line and cut to 200 chara
      "posted_by": {"user_id": "U0000000001", "bot_id": "B0000000001", "name": "Tickets", "app": true,
      "this_app": true},
      "reply_count": 3, "latest_reply": "1700000300.000100", "others_replied": true, "news": true,
-     "replies": [{"ts": "1700000200.000100", "user_id": "U0000000002", "bot_id": null, "name": "Ann Client",
+     "route": "app#882", "replies": [{"ts": "1700000200.000100", "user_id": "U0000000002", "bot_id": null, "name": "Ann Client",
      "this_app": false, "text": "Yes, @Ben agrees.", "files": [], "files_not_listed": 0},
      {"ts": "1700000300.000100", "user_id": "U0000000003", "bot_id": null, "name": "Ben", "this_app": false,
      "text": "Line one\nLine two", "files": ["plan.pdf"], "files_not_listed": 0}], "hints": []}], "lookalikes": 0}
@@ -129,11 +136,12 @@ those of the threads that `left_window` counts.
 
 ## --thread <ts> --json
 
-`ts`, `permalink`, `is_ticket`, `reply_count`, `messages` (the first message, then the last 20 replies, each cut to 1500
+`ts`, `permalink`, `is_ticket`, `route` (for a ticket, as in `--answers`; `null` for a thread that is not a ticket),
+`reply_count`, `messages` (the first message, then the last 20 replies, each cut to 1500
 characters, line breaks kept), `earlier_not_shown` and `long_thread` (only the first 2000 messages were read).
 
     {"version": 1, "command": "thread", "channel": "C0000000000", "ts": "1700003000.000100", "permalink": null,
-     "is_ticket": false, "reply_count": 1, "messages": [{"ts": "1700003000.000100", "user_id": "U0000000002",
+     "is_ticket": false, "route": null, "reply_count": 1, "messages": [{"ts": "1700003000.000100", "user_id": "U0000000002",
      "bot_id": null, "name": "Ann Client", "this_app": false, "text": "Which export formats?", "files": [],
      "files_not_listed": 0, "side": "outside", "through_app": false}, {"ts": "1700003100.000100",
      "user_id": "U0000000003", "bot_id": null, "name": "Ben Ours", "this_app": false, "text": "XLSX only.",

@@ -32,9 +32,11 @@ Without SLACK_TICKETS_TOKEN the token is read from the macOS Keychain, service "
 A tool that checks the channel on its own may set a third, SLACK_TICKETS_STATE, to a name of up to 32 lowercase
 letters, digits and hyphens: what it was shown is then kept in .slack-tickets/state-<name>.json, apart from the rest.
 
-batch.json: {"tickets": [{"id": "refund-wording", "top": "...", "details": "..."}]}
+batch.json: {"tickets": [{"id": "refund-wording", "top": "...", "details": "...", "route": "app#12"}]}
 Texts are Slack mrkdwn: *bold* with single asterisks (the question and each label), one line per field,
 nobody mentioned, and the top-level message says who asked ("*Asked by:* <name>").
+"route" (optional) is the work item the question belongs to, <repo>#<number> or an issue key like ENG-1405; it is
+posted as the Details' last line, "*Tracked in:* <route>".
 Results go to batch.result.json beside the batch. What --answers and --talk already showed, and where the oldest open ticket
 was, is kept in .slack-tickets/state.json in the project (the main checkout, when run in a git worktree).
 """
@@ -92,6 +94,10 @@ EMOJI_GLUE = {0xfe0e: None, 0xfe0f: None, 0x200d: None}  # what an emoji in a re
 INVISIBLE = re.compile('[\u3164\u115f\u1160\u2800\u034f]').search  # draw nothing, and no category rule catches them
 TIMESTAMP = re.compile(r'[0-9]{10}\.[0-9]{6}').fullmatch
 CHANNEL_ID = re.compile(r'[CG][A-Z0-9]{6,}').fullmatch
+# A work item: a repository's issue or pull request (app#12), or an issue key (ENG-1405). ASCII only, never a path or a URL.
+ROUTE = r'(?:[A-Za-z0-9._-]{1,64}#[1-9][0-9]{0,6}|[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6})'
+IS_ROUTE = re.compile(ROUTE).fullmatch
+ROUTE_LINE = re.compile(r'(?:\*Tracked in:\*|Tracked in:) (' + ROUTE + ')').fullmatch
 # The skill's own folder. realpath, so a symlinked script or skill folder still finds the files beside it.
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SETUP_FILES = (('The setup steps', 'references/setup.md'), ('The Slack app manifest', 'assets/slack-app-manifest.yaml'))
@@ -497,6 +503,12 @@ def remember_run(found, say=print):
     return remember(settled, name, say)
 
 
+def details_text(t):
+    """The Details as posted: the batch's own text, then, when the ticket has a route, the line that names it last."""
+    route = t.get('route')
+    return f'{t.get("details", "").rstrip()}\n*Tracked in:* {route}' if route else t.get('details', '')
+
+
 def problems(tickets):
     found = []
     ids = [t.get('id') for t in tickets]
@@ -512,7 +524,12 @@ def problems(tickets):
             found.append(f'{t.get("id")}: the top-level message says who asked ("Asked by: <name>")')
         if not is_ticket({'text': top}):
             found.append(f'{t.get("id")}: the first line must start with "*Q:", and the "Urgency" or "Asked by" field must be on a line after it')
-        if len(top) > 3500 or len(details) > 3500:
+        route = t.get('route')
+        if route is not None and not (isinstance(route, str) and IS_ROUTE(route)):
+            found.append(f'{t.get("id")}: "route" names one work item, like app#12 or ENG-1405, and nothing else')
+        if re.search(r'^[ *_]*Tracked in:', details, re.M):
+            found.append(f'{t.get("id")}: the "Tracked in" line comes from "route"; take it out of the Details')
+        if len(top) > 3500 or len(details_text(t)) > 3500:
             found.append(f'{t.get("id")}: too long for one message')
     return found
 
@@ -532,7 +549,7 @@ def post(path, flags):
     if '--post' not in flags:
         for t in tickets:
             mark = 'already posted' if done.get(t['id'], {}).get('details_ts') else 'to post'
-            print(f'--- {t["id"]} ({mark})\n{t["top"]}\n  [thread]\n{t["details"]}\n')
+            print(f'--- {t["id"]} ({mark})\n{t["top"]}\n  [thread]\n{details_text(t)}\n')
         print(f'Dry run: {count(len(tickets), "ticket")} for {channel}, nothing posted. Add --post to post.')
         return
 
@@ -547,7 +564,7 @@ def post(path, flags):
             time.sleep(1.2)
         where = state.get('channel', channel)
         if not state.get('details_ts'):
-            reply = call('chat.postMessage', tok, channel=where, thread_ts=state['ts'], text=t['details'], unfurl_links=False, unfurl_media=False)
+            reply = call('chat.postMessage', tok, channel=where, thread_ts=state['ts'], text=details_text(t), unfurl_links=False, unfurl_media=False)
             state['details_ts'] = reply['ts']
             save(result_path, done)
             time.sleep(1.2)
@@ -911,6 +928,23 @@ def same_author(one, other):
     return any(one.get(key) and one.get(key) == other.get(key) for key in ('user', 'bot_id'))
 
 
+def own_details(reply, ticket):
+    """The ticket's own Details reply: from its author, opening with the word Details, bold or not."""
+    return same_author(reply, ticket) and (reply.get('text') or '').lstrip(' *\n').startswith('Details')
+
+
+def route_of(ticket, thread):
+    """The work item a ticket is tracked in: the last line of its author's first Details reply when that line is exactly
+    "*Tracked in:* <route>", bold or not, with a link read as its words; else None. Slack text: cleaned, and it must pass
+    the batch's own pattern."""
+    details = next((r for r in thread if own_details(r, ticket)), None)
+    if details is None:
+        return None
+    last = clean(details.get('text') or '').rstrip().rsplit('\n', 1)[-1]
+    found = ROUTE_LINE(re.sub(r'<[^>|]*\|([^>]*)>', r'\1', last).strip())
+    return found.group(1) if found else None
+
+
 def us(tok):
     """The token's own user, bot and workspace ids and the workspace's address from auth.test; none when Slack does not say."""
     try:
@@ -1160,24 +1194,26 @@ def answers_data(flags, json_form=False):
         open_count += 0 if closed else 1
         last_seen = '0' if show_all else seen.get(ticket['ts'], '0')
         latest = ticket.get('latest_reply', '0')
-        fresh, fetched = [], False
+        fresh, fetched, thread = [], False, []
         if ticket.get('reply_count') and (show_all or float(latest) > float(last_seen)):
             thread, fetched = replies(channel, tok, ticket['ts'])[1:], True
             # The ticket's own Details reply, from its author, is part of the ticket, not an answer (bold or not).
-            fresh = [r for r in thread if float(r['ts']) > float(last_seen)
-                     and not (same_author(r, ticket) and (r.get('text') or '').lstrip(' *\n').startswith('Details'))]
+            fresh = [r for r in thread if float(r['ts']) > float(last_seen) and not own_details(r, ticket)]
         offered = [] if closed or repliers(ticket) else hints(ticket, messages)
         new_hints = [m for m in offered if show_all or float(m['ts']) > float(hinted.get(ticket['ts'], '0'))]
         if not fresh and not new_hints and not show_all:
             if fetched and not peek:  # nothing to show, so no need to read it again until it grows
                 seen[ticket['ts']] = latest
             continue
+        if not fetched and ticket.get('reply_count'):  # shown for its hints alone: its thread is read once, for the route
+            thread = replies(channel, tok, ticket['ts'])[1:]
         lines = people.plain(ticket['text']).split('\n')
         poster = None if ticket.get('bot_id') else people.name(ticket.get('user'))
         said = [(reply, people.plain(reply.get('text')), people.known(reply.get('user'))) for reply in fresh]
         noted = [(m, cut(one_line(people.plain(m.get('text'), look_up=False)), HINT_LENGTH), people.known(m.get('user')))
                  for m in new_hints]
-        shown.append({'ticket': ticket, 'closed': closed, 'lines': lines, 'poster': poster, 'replies': said, 'hints': noted})
+        shown.append({'ticket': ticket, 'closed': closed, 'lines': lines, 'poster': poster, 'replies': said, 'hints': noted,
+                      'route': route_of(ticket, thread)})
         if not peek and not show_all:
             seen[ticket['ts']] = latest
             if new_hints:
@@ -1201,8 +1237,9 @@ def answers_prose(found):
         parts = fields(lines)
         urgency = cut(next((part for part in parts if part.startswith('Urgency:')), ''), FIELD_LENGTH)
         by = next((' by ' + cut(part[len('Asked by:'):].strip(), FIELD_LENGTH) for part in parts if part.startswith('Asked by:')), '')
+        route = f' | route {item["route"]}' if item['route'] else ''
         poster = '' if item['poster'] is None else f" | posted from a person's account ({item['poster']})"
-        print(f'[{"closed" if item["closed"] else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{poster}')
+        print(f'[{"closed" if item["closed"] else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{route}{poster}')
         for reply, body, author in item['replies']:
             body = body.replace('\n', '\n      ')
             files = f' [{len(reply["files"])} file(s) attached]' if reply.get('files') else ''
@@ -1355,7 +1392,7 @@ def answers_json(found):
             'read_from': stamp(found['since']), 'open': found['open'],
             'tickets': [dict(ticket_json(item['ticket'], item['posted_by'], found['before'], item['closed'],
                                          permalink(people.own, found['channel'], item['ticket']['ts'])),
-                             replies=[message_json(r, people, body, author) for r, body, author in item['replies']],
+                             route=item['route'], replies=[message_json(r, people, body, author) for r, body, author in item['replies']],
                              hints=[message_json(m, people, text, author) for m, text, author in item['hints']])
                         for item in found['shown']],
             'lookalikes': lookalike_count(found['messages'])}
@@ -1377,7 +1414,7 @@ def talk_json(found):
 def thread_json(found):
     people = found['people']
     return {'channel': found['channel'], 'ts': found['ts'], 'permalink': permalink(people.own, found['channel'], found['ts']),
-            'is_ticket': is_ticket(found['top']), 'reply_count': int(thread_size(found['top'], len(found['later']))),
+            'is_ticket': is_ticket(found['top']), 'route': found['route'], 'reply_count': int(thread_size(found['top'], len(found['later']))),
             'messages': [sided_json(item, people) for item in found['entries']],
             'earlier_not_shown': len(found['later']) - len(found['listed']), 'long_thread': bool(found['more'])}
 
@@ -1551,7 +1588,7 @@ def thread_data(ts):
     listed = later[-THREAD_REPLIES:]
     entries = [entry(people, m, lambda text: cut(text, THREAD_LENGTH)) for m in [top] + listed]
     return {'channel': channel, 'ts': ts, 'top': top, 'people': people, 'later': later, 'listed': listed,
-            'entries': entries, 'more': more}
+            'entries': entries, 'more': more, 'route': route_of(top, later) if is_ticket(top) else None}
 
 
 def thread_prose(found):

@@ -29,12 +29,12 @@ HEAD = {'version': I, 'command': S, 'channel': S}
 SCHEMA = {
     'list': dict(HEAD, state=OS, read_from=OS, open=I, tickets=[TICKET], lookalikes=I, conversation=I),
     'answers': dict(HEAD, state=OS, all=B, peek=B, read_from=OS, open=I,
-                    tickets=[dict(TICKET, replies=[MESSAGE], hints=[MESSAGE])], lookalikes=I),
+                    tickets=[dict(TICKET, route=OS, replies=[MESSAGE], hints=[MESSAGE])], lookalikes=I),
     'talk': dict(HEAD, state=OS, all=B, peek=B, threads=[{'ts': OS, 'permalink': OS, 'last_word': S, 'reply_count': I,
                  'may_answer_ticket': OS, 'first': SIDED, 'replies': [SIDED], 'earlier_not_shown': I, 'new_not_shown': I,
                  'long_thread': B, 'new_read': I}], older_not_shown=I, not_read_yet=I, last_word_outside_or_unknown=I,
                  still_waiting=I, left_window=I, left_window_ts=[S]),
-    'thread': dict(HEAD, ts=S, permalink=OS, is_ticket=B, reply_count=I, messages=[SIDED], earlier_not_shown=I, long_thread=B),
+    'thread': dict(HEAD, ts=S, permalink=OS, is_ticket=B, route=OS, reply_count=I, messages=[SIDED], earlier_not_shown=I, long_thread=B),
     'error': {'version': I, 'command': S, 'error': S},
 }
 SIDES = {'this app', 'inside', 'outside', 'unknown'}
@@ -245,6 +245,25 @@ class AnswersJsonTests(JsonTestCase):
         doc = self.answers_doc('--all')
         self.matches(doc, 'answers', 'doc.tickets', 'doc.tickets[].replies', 'doc.tickets[].hints', 'doc.tickets[].replies[].files')
         self.assertEqual((doc['command'], doc['all'], doc['peek'], doc['open']), ('answers', True, False, 2))
+
+    def routed(self, route_line, ts=T1, question='Can we ship on Friday?'):
+        """A ticket with its Details, ending in the line given, and a reply from Ann."""
+        self.add(ticket(ts, top(question)), {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhat led to this.' + route_line},
+                 said(r(2), ANN, 'Yes'))
+
+    def test_answers_json_has_the_route_or_null(self):
+        self.routed('\n*Tracked in:* app#12')
+        self.routed('', ts=T3, question='Next?')
+        first, second = self.answers_doc('--all')['tickets']
+        self.assertEqual((first['route'], second['route']), ('app#12', None))
+
+    def test_answers_json_and_prose_agree_on_the_route(self):
+        self.routed('\n*Tracked in:* ENG-1405')
+        self.routed('', ts=T3, question='Next?')
+        prose = self.run_main('--answers', '--all', '--peek').out
+        doc = self.answers_doc('--all', '--peek')
+        self.assertEqual([t['route'] for t in doc['tickets']], ['ENG-1405', None])
+        self.assertEqual(re.findall(r'\| ts \d{10}\.\d{6}(?: \| route (\S+))?', prose), ['ENG-1405', ''])
 
     def test_the_replies_and_the_hint_are_those_of_the_plain_output(self):
         self.fill_channel()
@@ -803,6 +822,27 @@ class ThreadJsonTests(JsonTestCase):
         doc = self.thread_doc()
         self.assertEqual((len(doc['messages']), doc['earlier_not_shown'], doc['long_thread']), (21, 5, False))
         self.assertEqual(max(len(m['text']) for m in doc['messages']), 1503)
+
+    def test_thread_json_has_the_route_of_a_ticket_and_null_otherwise(self):
+        self.add(ticket(T1), {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhat led to this.\n*Tracked in:* app#12'})
+        self.add(said(ASK, ANN, 'Which export formats?'), ours(at(1), '*Details*\nx\n*Tracked in:* app#12'))
+        self.add(ticket(T3, top('Next?')), {'ts': r(30), 'user': BOT, 'text': '*Details*\nNo route.'})
+        self.assertEqual(self.thread_doc(T1)['route'], 'app#12')
+        self.assertIsNone(self.thread_doc(ASK)['route'])
+        self.assertIsNone(self.thread_doc(T3)['route'])
+
+    def test_thread_json_reads_the_route_from_details_longer_than_the_cut(self):
+        text = '*Details*\n' + 'y' * 2000 + '\n*Tracked in:* app#12'
+        self.add(ticket(T1), {'ts': r(1), 'user': BOT, 'text': text})
+        doc = self.thread_doc(T1)
+        self.assertEqual(len(doc['messages'][1]['text']), 1503)
+        self.assertEqual(doc['route'], 'app#12')
+
+    def test_thread_json_reads_the_route_from_a_details_before_the_last_twenty_replies(self):
+        self.add(ticket(T1), {'ts': r(1), 'user': BOT, 'text': '*Details*\nx\n*Tracked in:* app#12'},
+                 *[said(at(n), BEN, f'Reply {n}') for n in range(1, 26)])
+        doc = self.thread_doc(T1)
+        self.assertEqual((len(doc['messages']), doc['route']), (21, 'app#12'))
 
     def test_a_long_thread_says_so(self):
         self.add(said(ASK, ANN, 'Question'), *[said(at(n), ANN, f'Reply {n}') for n in range(1, 2101)])

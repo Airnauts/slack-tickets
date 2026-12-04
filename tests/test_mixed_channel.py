@@ -42,6 +42,22 @@ class HintTests(SlackTestCase):
         self.assertRegex(out, r'\n    > Ann Client, [^:]+:\d\d: Yes, Friday is fine\.\n')
         self.assertNotIn('No new replies.', out)
 
+    def test_a_ticket_shown_for_a_hint_alone_has_its_thread_read_for_its_route(self):
+        self.slack.respond('conversations.replies', lambda **payload: {'ok': True, 'messages': [
+            ticket(T1), {'ts': FIRST_REPLY, 'user': BOT, 'text': '*Details*\nWhat led to this.\n*Tracked in:* app#12'}]})
+        self.remember_seen({T1: FIRST_REPLY})
+        out = self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'conversations.replies', 'users.info'])
+        self.assertIn(f' | ts {T1} | route app#12\n', out)
+        self.assertIn('    > Ann Client, ', out)
+
+    def test_a_ticket_with_no_thread_shown_for_a_hint_makes_no_extra_call(self):
+        self.first = ticket(T1)
+        self.show()
+        out = self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'users.info'])
+        self.assertNotIn(' | route', out)
+
     def test_a_hint_is_shown_once(self):
         self.answers()
         self.assertEqual(self.state()['hinted'], {T1: CHAT})

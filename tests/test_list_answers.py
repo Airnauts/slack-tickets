@@ -465,6 +465,67 @@ class AnswersTests(SlackTestCase):
         self.authored_by_bots(None, None)
         self.assertIn('What led to this', self.answers())
 
+    def with_details(self, text, **extra):
+        self.thread[1] = dict(self.thread[1], text=text, **extra)
+        return self.answers('--peek')
+
+    def test_the_second_line_names_the_route(self):
+        out = self.with_details('*Details*\nWhat led to this.\n*Tracked in:* app#12')
+        self.assertRegex(out, rf' by Jo Tester \| ts {re.escape(T1)} \| route app#12\n')
+
+    def test_a_ticket_without_a_route_prints_as_it_did(self):
+        out = self.answers('--peek')
+        self.assertRegex(out, rf' by Jo Tester \| ts {re.escape(T1)}\n')
+        self.assertNotIn('route', out)
+
+    def test_the_route_comes_before_the_posters_name(self):
+        self.history(ticket(T1, user=ANN, bot_id=None, reply_count=3, reply_users=[BOT, ANN, BEN], latest_reply=self.latest))
+        self.thread[1] = dict(self.thread[1], user=ANN, text='*Details*\nx\n*Tracked in:* ENG-1405')
+        self.assertIn(f" | ts {T1} | route ENG-1405 | posted from a person's account (Ann Client)\n", self.answers())
+
+    def test_a_route_line_without_bold_reads_as_a_route(self):
+        out = self.with_details('Details\nWhat led to this.\nTracked in: ENG-1405')
+        self.assertIn(f' | ts {T1} | route ENG-1405\n', out)
+
+    def test_a_route_line_in_someone_elses_reply_is_ignored(self):
+        self.thread[2] = dict(self.thread[2], text='*Details*\n*Tracked in:* ENG-9')
+        out = self.with_details('*Details*\nWhat led to this.')
+        self.assertNotIn(' | route', out)
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
+
+    def test_a_route_line_that_is_not_the_last_line_is_ignored(self):
+        out = self.with_details('*Details*\n*Tracked in:* app#12\nMore words.')
+        self.assertNotIn(' | route', out)
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
+
+    def test_a_route_line_with_more_words_or_an_invalid_route_is_no_route(self):
+        for line in ('*Tracked in:* app#12 please', '*Tracked in:* eng-9', '*Tracked in:* ', 'Tracked in app#12', '*Tracked in:*  app#12',
+                     '*Tracked in:* app#12 and app#13', '*Tracked in:* https://github.com/acme/app/pull/12', 'See *Tracked in:* app#12',
+                     '*Tracked in:* app #1', '*Tracked in:* app\u200b#1'):
+            with self.subTest(line=line):
+                self.assertNotIn(' | route', self.with_details(f'*Details*\nWhat led.\n{line}'))
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
+
+    def test_the_route_is_read_from_the_authors_first_details_only(self):
+        update = {'ts': '1700000150.000100', 'user': BOT, 'text': '*Update* (Jo, today): moved.\n*Tracked in:* app#99'}
+        self.thread.insert(2, update)
+        self.assertNotIn(' | route', self.with_details('*Details*\nWhat led to this.'))
+        update['text'] = 'Details\nOnce more.\n*Tracked in:* app#99'
+        self.assertNotIn(' | route', self.with_details('*Details*\nWhat led to this.'))
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led to this.\n*Tracked in:* app#12'))
+
+    def test_a_route_line_with_hidden_characters_or_a_link_reads_as_seen(self):
+        self.assertIn(' | route socket.io#5\n', self.with_details('*Details*\nx\n*Tracked in:* <http://socket.io|socket.io>#5'))
+        self.assertIn(' | route app#1\n', self.with_details('*Details*\nx\n*Tracked in:* app#1\u200b'))
+        self.assertIn(' | route app#1\n', self.with_details('*Details*\nx\n*Tracked in:* app#1\n\n'))
+
+    def test_details_from_another_bot_gives_no_route(self):
+        self.authored_by_bots('B0000000001', 'B0000000002')
+        self.thread[1]['text'] = '*Details*\nWhat led.\n*Tracked in:* app#12'
+        self.assertNotIn(' | route', self.answers('--peek'))
+        self.thread[1]['bot_id'] = 'B0000000001'
+        self.assertIn(' | route app#12\n', self.answers('--peek'))
+
     def test_an_old_format_ticket_and_its_plain_details(self):
         latest = '1700000200.000100'
         parent = ticket(T1, OLD_TOP.format(question='Can we ship on Friday?'), reply_count=2, reply_users=[BOT, ANN],
@@ -980,6 +1041,63 @@ class PostTests(SlackTestCase):
         result = self.run_main(self.batch(), '--post')
         self.assertEqual(result.code, 'chat.postMessage: ratelimited')
         self.assertEqual(self.read_json('batch.result.json'), {'ship-friday': {'ts': '1700000001.000100', 'channel': CHANNEL}})
+
+
+    def route_problems(self, route):
+        return self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'Some details', 'route': route}])
+
+    def test_a_route_is_valid_only_in_its_two_forms(self):
+        good = ['app#12', 'slack-tickets#882', 'a.b_c-d#1', 'x' * 64 + '#1', 'app#9999999', 'ENG-1405', 'AB-1', 'A1-2',
+                'ABCDEFGHIJ-1', '.github#3']
+        bad = ['x' * 65 + '#1', '#12', 'app#', 'app 12', 'app#12 ', ' app#12', 'app#12\n', 'eng-1405', 'E-1', '1ENG-2',
+               'ABCDEFGHIJK-1', 'ENG-1405x', 'app#12345678', 'https://github.com/acme/app/pull/12', 'acme/app#12',
+               '<@U0000000001>', 'app#\uff11\uff12', '\uff25NG-1', 'app#12\u200b', 'ENG\u20101405', '', 'app#1#2', '12',
+               ['app#1'], 'app#0', 'app#007', 'ENG-0', 'ENG-01', 12, True]
+        for route in good:
+            with self.subTest(good=route):
+                self.assertEqual(self.route_problems(route), [])
+        for route in bad:
+            with self.subTest(bad=route):
+                found = self.route_problems(route)
+                self.assertEqual(len(found), 1, found)
+                self.assertEqual(found[0], 'a: "route" names one work item, like app#12 or ENG-1405, and nothing else')
+
+    def test_no_route_is_no_problem(self):
+        self.assertEqual(self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'Some details'}]), [])
+        self.assertEqual(self.route_problems(None), [])
+
+    def test_a_tracked_in_line_written_in_the_details_is_refused(self):
+        for line in ('*Tracked in:* app#12', 'Tracked in: app#12', '_Tracked in:_ app#12', ' * Tracked in: app#12'):
+            for route in (None, 'ENG-1'):
+                with self.subTest(line=line, route=route):
+                    found = self.tickets.problems([{'id': 'a', 'top': top(), 'details': f'*Details*\n{line}', 'route': route}])
+                    self.assertEqual(found, ['a: the "Tracked in" line comes from "route"; take it out of the Details'])
+        self.assertEqual(self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'It was Tracked in: our tool.'}]), [])
+
+    def test_the_route_line_counts_toward_the_length(self):
+        details = 'x' * 3480
+        self.assertEqual(self.tickets.problems([{'id': 'a', 'top': top(), 'details': details}]), [])
+        found = self.tickets.problems([{'id': 'a', 'top': top(), 'details': details, 'route': 'app#12'}])
+        self.assertEqual(found, ['a: too long for one message'])
+
+    def test_a_dry_run_shows_the_details_with_the_route_line_last(self):
+        path = self.batch([{'id': 'a', 'top': top(), 'details': '*Details*\nWhat led to this.\n\n', 'route': 'app#12'},
+                           {'id': 'b', 'top': top('Next?'), 'details': '*Details*\nThe words.'}])
+        out = self.run_main(path).out
+        self.assertIn('--- a (to post)\n' + top() + '\n  [thread]\n*Details*\nWhat led to this.\n*Tracked in:* app#12\n\n', out)
+        self.assertIn('--- b (to post)\n' + top('Next?') + '\n  [thread]\n*Details*\nThe words.\n\n', out)
+        self.assertEqual(self.slack.calls, [])
+
+    def test_posting_sends_the_route_as_the_details_last_line(self):
+        self.fake_post()
+        path = self.batch([{'id': 'a', 'top': top(), 'details': '*Details*\nWhat led to this.', 'route': 'app#12'},
+                           {'id': 'b', 'top': top('Next?'), 'details': '*Details*\nThe words.\n', 'route': 'ENG-1405'},
+                           {'id': 'c', 'top': top('Last?'), 'details': '*Details*\nNo route.\n'}])
+        self.assertIsNone(self.run_main(path, '--post').code)
+        sent = self.slack.made('chat.postMessage')
+        self.assertEqual([sent[1]['text'], sent[3]['text'], sent[5]['text']],
+                         ['*Details*\nWhat led to this.\n*Tracked in:* app#12', '*Details*\nThe words.\n*Tracked in:* ENG-1405',
+                          '*Details*\nNo route.\n'])
 
 
 class MainTests(SlackTestCase):
