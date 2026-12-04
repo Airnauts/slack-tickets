@@ -203,11 +203,11 @@ def open_plain(path):
     return open(path, 'rb', opener=lambda name, flags: os.open(name, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)))
 
 
-def why_not(info):
+def why_not(info, limit=1_000_000, over='over 1 MB'):
     """Why a file that was just opened must not be read, from its fstat; '' when it may."""
     return ('not a plain file' if not stat.S_ISREG(info.st_mode)
             else 'it has more than one name' if info.st_nlink != 1
-            else 'over 1 MB' if info.st_size > 1_000_000 else '')
+            else over if info.st_size > limit else '')
 
 
 def sources():
@@ -584,11 +584,10 @@ def checkout_top():
     return os.path.abspath(top) if top else None
 
 
-def dotted(path):
-    """True when a part of path, as written and as it really is, starts with a dot. One prefix is exempt: when git reports
-    the current checkout's top folder as <dir>/.claude/worktrees/<name> (a Claude Code worktree), its .claude and worktrees
-    parts do not count for a file below it, so .git, .claude and .env in the worktree still do."""
-    top = checkout_top()
+def dotted(path, top):
+    """True when a part of path, as written and as it really is, starts with a dot. One prefix is exempt: when top, the
+    current checkout's top folder from checkout_top(), is <dir>/.claude/worktrees/<name> (a Claude Code worktree), its
+    .claude and worktrees parts do not count for a file below it, so .git, .claude and .env in the worktree still do."""
     for place, root in ((os.path.abspath(path), top), (os.path.realpath(path), top and os.path.realpath(top))):
         exempt = set()
         if root and (place + os.sep).startswith(root + os.sep):
@@ -623,8 +622,9 @@ def load_image(path):
     kind = IMAGE_KINDS.get(os.path.splitext(path)[1].lower())
     if not kind:
         return 'only a .png, .jpg or .jpeg file can be attached'
+    top = checkout_top()
     try:
-        if dotted(path):
+        if dotted(path, top):
             return DOT_REFUSAL
     except (OSError, ValueError) as error:
         return f'its path cannot be read ({type(error).__name__})'
@@ -632,9 +632,8 @@ def load_image(path):
         with open_plain(path) as source:
             info = os.fstat(source.fileno())
             real = descriptor_path(source.fileno()) or os.path.realpath(path)
-            refusal = ('not a plain file' if not stat.S_ISREG(info.st_mode) else 'it has more than one name' if info.st_nlink != 1
-                       else 'over 10 MB' if info.st_size > IMAGE_LIMIT else 'it is empty' if not info.st_size
-                       else PATH_REFUSAL if odd_path(real) else DOT_REFUSAL if dotted(real) else '')
+            refusal = why_not(info, IMAGE_LIMIT, 'over 10 MB') or (
+                'it is empty' if not info.st_size else PATH_REFUSAL if odd_path(real) else DOT_REFUSAL if dotted(real, top) else '')
             data = b'' if refusal else source.read(IMAGE_LIMIT + 1)
     except FileNotFoundError:
         return 'there is no such file'
@@ -941,10 +940,14 @@ def mark(state, attach):
     """The dry run's word for where a ticket stands, from what the result file holds."""
     top = f'top posted at {state["ts"]}' if 'ts' in state else ''
     if not state.get('details_ts'):
-        return f'{top}; to post: Details' + (', image' if attach and 'file_share' not in state else '') if top else 'to post'
+        if not top:
+            return 'to post'
+        return f'{top}; to post: Details' + (', image' if attach and 'file_share' not in state else '')
     if not attach or state.get('file_share') == 'done':
         return 'already posted'
-    return 'posted, image to attach' + (f'; {top}' if top else '') if 'file_share' not in state else 'posted, image not attached: drag it in by hand'
+    if 'file_share' in state:
+        return 'posted, image not attached: drag it in by hand'
+    return 'posted, image to attach' + (f'; {top}' if top else '')
 
 
 def not_attached(name, state, link):
@@ -960,7 +963,7 @@ def trusted(record, channel):
     """True when a result file's record is one this run may act on: a dict whose channel, when it has one, is this run's, and
     whose timestamps, when it has them, are timestamps."""
     return (isinstance(record, dict) and ('channel' not in record or record['channel'] == channel)
-            and all(key not in record or (isinstance(record[key], str) and bool(TIMESTAMP(record[key]))) for key in ('ts', 'details_ts')))
+            and all(key not in record or stamp(record[key]) is not None for key in ('ts', 'details_ts')))
 
 
 def own_link(link, channel):
