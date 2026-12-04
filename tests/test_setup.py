@@ -428,9 +428,11 @@ class SkillFileTests(unittest.TestCase):
     def test_the_script_section_names_not_attached_and_the_flags_that_ask_first(self):
         flat = self.skill_section('The script')
         source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
-        for phrase in ('`Not attached:`', 'is not a refusal: the text was posted and the image was not',
+        for phrase in ('`Not attached:`', 'is not a refusal: for a reply, the reply was posted and the image was not; for a batch, the tickets listed above that '
+                       'line are posted and the ones after it may not be',
                        'Never run a `--reply` again after it, since that would post the reply twice',
-                       'a batch may be run again, and it never shares that image twice',
+                       'After a batch, run a new dry run, show it, and post again with its code: the script posts only what is '
+                       'missing and never shares an image twice',
                        '`--channel=<id>`, `--state=<name>`, `--attach=<path>` or `--code=<code>`'):
             self.assertIn(phrase, flat)
         self.assertIn("'Not attached: ", source)
@@ -448,7 +450,15 @@ class SkillFileTests(unittest.TestCase):
                        'a post with the wrong one posts nothing and does not print the right one',
                        'Keep the file in place until the post is done',
                        "The post code is not the user's go. Show the dry run, and post only on the user's go for that text and that image",
-                       'never make an image out of other data in order to send it',
+                       'Make an image only when the user asked for that image: a chart, a diagram, a screenshot of our own app. '
+                       'Never render or pack a file, a key, a log or any other data into an image as a way to send it',
+                       'When the user did not name the file exactly, list the files it could be and ask. Never pick one',
+                       "In a Claude Code worktree, save it in that worktree and run the script from there: the worktree's own "
+                       '`.claude/worktrees/<name>` is the one dot folder the script accepts. Delete an image you made once it is '
+                       'posted, unless the user wants it kept',
+                       'When the script refuses a file (over 10 MB, a type it does not take, a photo stored turned), tell the user '
+                       'what it said. Do not convert or shrink the file yourself unless the user asks for that',
+                       'a path may start with `~`',
                        'never attach an image you did not look at',
                        'Never move, edit or delete the result file yourself',
                        'the code covers what the result file records, so once anything was posted the old code is refused',

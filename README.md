@@ -150,27 +150,33 @@ from another machine.
 
 Claude can attach one PNG or JPEG image to a ticket or a reply, such as a screenshot, when you named the file or asked
 for it to be made. A batch ticket takes `"attach": "<path>"` (a relative path is read from the batch file's folder), and
-`--reply` takes `--attach=<path>`.
+`--reply` takes `--attach=<path>`. A path may start with `~`.
 
 - **What can be attached.** A PNG, or a `.jpg` or `.jpeg` file, whose bytes match its name: a plain file with one
   name, at most 10 MB, reached through no symbolic link, and in no folder whose name starts with a dot. The one
   exception is a Claude Code worktree: when git reports the project's top folder as `<dir>/.claude/worktrees/<name>`,
   those two folders do not count for a file below it, and `.git`, `.claude` and `.env` in it still do. The rule is
   applied to the path as written, to its real path and to the path of the file the script opened. A photo stored
-  turned is refused: export it upright, or as a PNG.
-- **What is removed.** The script keeps only the parts that draw the picture and drops the hidden ones an image can
-  carry: text, dates, camera and location data, colour profiles and thumbnails. The image goes out as `image-1.png` or
+  turned is refused: export it upright and attach that. So is an image whose Exif data cannot be read: export it again
+  without Exif.
+- **What is removed.** The script keeps only the parts that draw the picture, and a PNG's pixel density, so a Retina
+  screenshot does not open at double size. It drops the hidden parts an image can carry: text, dates, camera and
+  location data, colour profiles and thumbnails. The colour profile is removed with the rest, so a screenshot from a
+  wide-gamut display can look slightly duller. The image goes out as `image-1.png` or
   `image-1.jpg`, into the thread after the Details (or after the reply's text), never onto the question itself.
 - **The post code.** The dry run shows facts about the file, never its content (`File:`, which also names the real file
   when that differs from the path given, `Type:`, `Removed:`, `Posted as:`), and a `Post code:`. The post needs `--post
   --code=<code>` with that code. The code ties a post to a dry run: if the file or a text changed since, nothing is
   posted, and a wrong or missing code posts nothing and does not print the right one. It does not show that a person saw
   the dry run. It also covers what `batch.result.json` records, so a rerun after a stop needs a new dry run and its
-  code. A result file that holds a record for another channel, or one with a timestamp that is not one, stops the run,
-  the dry run too: moving that file away posts the batch from the start, every ticket again. The image is uploaded,
-  still private, before any text is posted, so a refused upload stops the run with nothing posted. A line that starts
-  with `Not attached:` means the text went out and the image did not; it says where to drag the file by hand. After it,
-  a `--reply` is never run again, since that would post the reply twice.
+  code. A batch posts everything to the channel the run is set for and records that channel. A result file that holds
+  a record for another channel, or one with a timestamp that is not one, stops the run, the dry run too, and says to
+  run the batch for the channel it was posted to: moving that file away posts the batch from the start, every ticket
+  again. Images are uploaded before any text is posted, so a refused upload stops the run with nothing posted. When a
+  later step fails, an uploaded image stays in the workspace, private to the app, and a rerun uploads it again. A line
+  that starts with `Not attached:` means the text went out and the image did not (in a batch, the tickets after it may
+  not be posted yet: run a new dry run and post again with its code); it says where to drag the file by hand. After
+  it, a `--reply` is never run again, since that would post the reply twice.
 - **The permission.** It needs the app's `files:write` scope, which an app made from an older manifest does not have.
   `tickets.py --check` says on its last line whether the app has it (`Attaching images: yes.` or `no`), and the setup
   steps ("Images (optional)", in `tickets.py --setup`) say how to add it and reinstall the app. A workspace that
@@ -187,36 +193,46 @@ The upload was built from Slack's documentation and its tests use a stand-in for
 channel.
 
 For the first try, invite the app to that channel and use a screenshot of nothing private, in a folder whose name does
-not start with a dot. Then:
+not start with a dot. Run the steps in a scratch folder that is not a project with a channel set, and pass
+`--channel=<test>`, the test channel's id, to every command: `--channel=` is refused in a project that has a channel
+set. In a session where `SLACK_TICKETS_CHANNEL` is the test channel, leave the flag out. Then:
 
 1. Run `tickets.py --check --channel=<test>`. It prints three lines. Note whether the last says `Attaching images: no,
    the app lacks files:write. ...` or `Attaching images: not known, ...`.
-2. Before adding the scope, run `tickets.py --reply <ticket ts> note.txt --attach=<png> --channel=<test>`. The dry run
-   shows `File:`, `Type:`, `Removed:`, `Posted as: image-1.png, ...` and `Post code:`. Add `--post --code=<code>`. Expect
+2. Post one ticket without an image, to have a thread to reply in. Write a batch of one ticket and run
+   `tickets.py <batch.json> --channel=<test>` as a dry run, then `tickets.py <batch.json> --post --channel=<test>`. Take
+   the ticket's `ts` from `tickets.py --list --channel=<test>`.
+3. Before adding the scope, run `tickets.py --reply <ts> note.txt --attach=<png> --channel=<test>`. The dry run shows
+   `File:`, `Type:`, `Removed:`, `Posted as: image-1.png, ...` and `Post code:`. Add `--post --code=<code>`. Expect
    `Not posted: Slack would not take the image (missing_scope: ...). This run posted nothing.` and nothing new in the
    thread.
-3. Add `files:write` as the setup steps say, reinstall the app, and run `--check` again. Expect `Attaching images: yes.`
-4. Post a batch of one ticket with `"route": "slack-tickets#1"` and `"attach": "<png>"`. The dry run shows the Details
-   with `*Tracked in:* slack-tickets#1` last, the image block, and `Dry run: 1 ticket and 1 image ...`. Edit one word of
-   the batch and post with the old code: expect `Not posted: --code= is not the post code of this batch ...` and nothing
-   posted. Run the dry run again and post with the new code. Expect `<id>: <link>` and `Posted 1 ticket. Results: ...`.
-5. In Slack, check that the top-level message has no image, that the Details ends with the `Tracked in` line, and that
+4. Add `files:write` as the setup steps say, reinstall the app, and run `tickets.py --check --channel=<test>` again.
+   Expect `Attaching images: yes.`
+5. Post a batch of one ticket, in a second batch file, with `"route": "slack-tickets#1"` and `"attach": "<png>"`. The
+   dry run, `tickets.py <batch.json> --channel=<test>`, shows the Details with `*Tracked in:* slack-tickets#1` last, the image
+   block, and `Dry run: 1 ticket and 1 image ...`. Edit one word of the batch and run
+   `tickets.py <batch.json> --post --code=<the old code> --channel=<test>`: expect `Not posted: --code= is not the post
+   code of what would be posted now ...` and nothing posted. Run the dry run again and post with the new code. Expect
+   `<id>: <link>` and `Posted 1 ticket. Results: ...`.
+6. In Slack, check that the top-level message has no image, that the Details ends with the `Tracked in` line, and that
    `image-1.png` sits right after the Details. Download it and check that `shasum -a 256` starts with the 12 characters
    after `sha256` in the dry run. Check that `batch.result.json` says `"file_share": "done"`.
-6. Run the dry run again: it marks the ticket `already posted` and prints a new post code, since the result file now
-   records the post. Run `--post --code=` with that new code. Expect only the link line and `Posted 1 ticket.`, and
-   nothing new in Slack. The image file must still be in place.
-7. Run `tickets.py --list --channel=<test>`. Expect `thread 2, no reply yet` and no `NEW`.
-8. Run `tickets.py --answers --channel=<test>` twice. Expect `No new replies.` both times. If the image shows as a reply,
-   run `tickets.py --thread <ts> --json` and note its `user`, `bot_id`, `text` and `files`.
-9. Run `tickets.py --thread <ts> --json --channel=<test>`. Expect `"route": "slack-tickets#1"`. Repeat with a dotted
-   route, `socket.io#5`, in a second batch.
-10. Send a reply with a JPEG from a phone, with `--attach=` and then `--post --code=`. Expect `Replied in the thread of
-    ...` and then `Attached image-1.jpg to the thread of ...`. A photo stored turned is refused with `Not posted: ...:
-    this photo is stored turned ...`; try one stored upright too.
-11. If a channel shared with another organization is at hand, repeat step 10 there and note which line came: `Not posted:
-    Slack would not take the image ...` or `Not attached: Slack refused to share the image ...`.
-12. From an agent's sandbox, once. Expect success, or `Not posted: the image could not be sent to files.slack.com ...`
+7. Run the dry run again: it marks the ticket `already posted` and prints a new post code, since the result file now
+   records the post. Run `tickets.py <batch.json> --post --code=<the new code> --channel=<test>`. Expect only the link
+   line and `Posted 1 ticket.`, and nothing new in Slack. The image file must still be in place.
+8. Run `tickets.py --list --channel=<test>`. Expect the image ticket's line to say `thread 2, no reply yet` and no
+   `NEW`.
+9. Run `tickets.py --answers --channel=<test>` twice. Expect `No new replies.` both times. If the image shows as a
+   reply, run `tickets.py --thread <ts> --json --channel=<test>` and note its `user`, `bot_id`, `text` and `files`.
+10. Run `tickets.py --thread <ts> --json --channel=<test>` for the image ticket. Expect `"route": "slack-tickets#1"`.
+    Repeat with a dotted route, `socket.io#5`, in a second batch.
+11. Send a reply with a JPEG from a phone: `tickets.py --reply <ts> note.txt --attach=<jpeg> --channel=<test>`, then the
+    same with `--post --code=<code>`. Expect `Replied in the thread of ...` and then `Attached image-1.jpg to the thread
+    of ...`. A photo stored turned is refused with `Not posted: ...: this photo is stored turned ...`; try one stored
+    upright too.
+12. If a channel shared with another organization is at hand, repeat step 11 there and note which line came: `Not
+    posted: Slack would not take the image ...` or `Not attached: Slack refused to share the image ...`.
+13. From an agent's sandbox, once. Expect success, or `Not posted: the image could not be sent to files.slack.com ...`
     with nothing posted.
 
 ## The script
