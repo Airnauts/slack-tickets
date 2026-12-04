@@ -13,6 +13,8 @@
   tickets.py --thread <ts>         one thread in full: any top-level message of the channel
   tickets.py --reply <ts> note.txt         dry run of a reply in a thread, a ticket's or any other: shows the message it starts with
   tickets.py --reply <ts> note.txt --post  posts it (a reply outside a ticket's thread starts with "*Reply* (<name>): ")
+  tickets.py --reply <ts> note.txt --attach=<image>        dry run of a reply that also puts one PNG or JPEG in the thread
+  tickets.py --reply <ts> note.txt --attach=<image> --post --code=<code>   posts it, when the code is the dry run's
   tickets.py --close <ts>          marks a ticket closed with a check mark (the top-level message's timestamp)
   tickets.py --reopen <ts>         takes this app's check mark off a ticket, so it is open again
   tickets.py --check               says which channel and whose token (never prints the token)
@@ -23,6 +25,7 @@
   tickets.py ... --json            with --list, --answers, --talk or --thread: one JSON document, the form for tools
   tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
   tickets.py ...                   at most one of --reply, --close and --reopen in a call
+  tickets.py ...                   --attach= only with --reply, --code= only with --post, each once
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
   SLACK_TICKETS_CHANNEL   the channel's id, for example C0123456789
@@ -37,11 +40,16 @@ Texts are Slack mrkdwn: *bold* with single asterisks (the question and each labe
 nobody mentioned, and the top-level message says who asked ("*Asked by:* <name>").
 "route" (optional) is the work item the question belongs to, <repo>#<number> or an issue key like ENG-1405; it is
 posted as the Details' last line, "*Tracked in:* <route>".
+"attach" (optional) is one PNG or JPEG of at most 10 MB, read from the batch file's folder when relative; its metadata
+is removed and it goes into the thread after the Details as image-1.png or image-1.jpg. A post that carries an image
+needs --code=<code>, the post code its dry run printed.
 Results go to batch.result.json beside the batch. What --answers and --talk already showed, and where the oldest open ticket
 was, is kept in .slack-tickets/state.json in the project (the main checkout, when run in a git worktree).
 """
+import binascii
 import datetime
 import errno
+import hashlib
 import io
 import json
 import os
@@ -98,6 +106,23 @@ CHANNEL_ID = re.compile(r'[CG][A-Z0-9]{6,}').fullmatch
 ROUTE = r'(?:[A-Za-z0-9._-]{1,64}#[1-9][0-9]{0,6}|[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6})'
 IS_ROUTE = re.compile(ROUTE).fullmatch
 ROUTE_LINE = re.compile(r'(?:\*Tracked in:\*|Tracked in:) (' + ROUTE + ')').fullmatch
+IMAGE_LIMIT = 10_000_000
+IMAGE_PARTS = 100_000  # parts (chunks or segments) an image may hold
+IMAGE_KINDS = {'.png': 'PNG', '.jpg': 'JPEG', '.jpeg': 'JPEG'}
+IMAGE_NAMES = {'PNG': 'image-1.png', 'JPEG': 'image-1.jpg'}
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+PNG_END = b'\x00\x00\x00\x00IEND\xaeB`\x82'
+# Kept: what shows the picture as drawn. Text, dates, EXIF, colour profiles (which can name a device) and the rest go.
+PNG_KEPT = frozenset((b'IHDR', b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB', b'IDAT', b'IEND'))
+PNG_BEFORE_DATA = frozenset((b'PLTE', b'tRNS', b'gAMA', b'cHRM', b'sRGB'))
+PNG_NAMED = frozenset((b'tEXt', b'zTXt', b'iTXt', b'eXIf', b'tIME', b'iCCP', b'pHYs'))  # named when removed; others are "other"
+PNG_LIMITS = {b'PLTE': 768, b'tRNS': 256, b'gAMA': 4, b'cHRM': 32, b'sRGB': 1}  # bytes of data a kept part may carry
+JPEG_FRAMES = frozenset((0xC0, 0xC1, 0xC2, 0xC3, 0xC9, 0xCA, 0xCB))  # baseline, extended, progressive, lossless; not hierarchical
+JPEG_KEPT = JPEG_FRAMES | {0xC4, 0xCC, 0xDA, 0xDB, 0xDD}  # Huffman and arithmetic tables, a scan, quantization tables, restarts
+TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
+          'Export it upright, or as a PNG, and attach that')
+CODE = re.compile(r'[0-9a-f]{16}').fullmatch
+NOTHING_POSTED = 'This run posted nothing.'
 # The skill's own folder. realpath, so a symlinked script or skill folder still finds the files beside it.
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SETUP_FILES = (('The setup steps', 'references/setup.md'), ('The Slack app manifest', 'assets/slack-app-manifest.yaml'))
@@ -503,6 +528,243 @@ def remember_run(found, say=print):
     return remember(settled, name, say)
 
 
+class Turned(ValueError):
+    """A JPEG whose Exif says it is stored turned, or whose Exif cannot be read to say it is not."""
+
+
+def dotted(path):
+    """True when a part of path, as written and as it really is, starts with a dot. Inside the current checkout only the
+    parts below its top folder count, so a file in a Claude Code worktree (.claude/worktrees/<name>) can be attached while
+    .git, .claude and .env in it cannot."""
+    try:
+        top = os.path.dirname(os.path.dirname(state_paths()[-1]))
+    except OSError:  # the current folder is gone
+        top = None
+    for place, root in ((os.path.abspath(path), top and os.path.abspath(top)), (os.path.realpath(path), top and os.path.realpath(top))):
+        if root and (place + os.sep).startswith(root + os.sep):
+            place = os.path.relpath(place, root)
+        if any(part.startswith('.') for part in place.split(os.sep)):
+            return True
+    return False
+
+
+def load_image(path):
+    """One PNG or JPEG named for a post, read once through one descriptor and stripped of all it carries besides its
+    picture. The image as a dict, or a str that says why it is refused. Reads only a plain file of one name and at most
+    IMAGE_LIMIT bytes, reached through no link and by no path with a dot part (see dotted()); a JPEG stored turned is
+    refused."""
+    if not path or '\n' in path or '\t' in path or clean(path) != path:
+        return 'its path is empty or holds a control character'
+    kind = IMAGE_KINDS.get(os.path.splitext(path)[1].lower())
+    if not kind:
+        return 'only a .png, .jpg or .jpeg file can be attached'
+    try:
+        if dotted(path):
+            return 'it is in a folder, or has a name, that starts with a dot'
+    except (OSError, ValueError) as error:
+        return f'its path cannot be read ({type(error).__name__})'
+    try:
+        with open_plain(path) as source:
+            info = os.fstat(source.fileno())
+            refusal = ('not a plain file' if not stat.S_ISREG(info.st_mode) else 'it has more than one name' if info.st_nlink != 1
+                       else 'over 10 MB' if info.st_size > IMAGE_LIMIT else 'it is empty' if not info.st_size else '')
+            data = b'' if refusal else source.read(IMAGE_LIMIT + 1)
+    except FileNotFoundError:
+        return 'there is no such file'
+    except OSError as error:
+        return ('it is reached through a link' if error.errno == errno.ELOOP else 'not a plain file' if error.errno == errno.EISDIR
+                else f'it cannot be read ({type(error).__name__})')
+    if refusal or len(data) > IMAGE_LIMIT:
+        return refusal or 'over 10 MB'
+    if not data.startswith(PNG_SIGNATURE if kind == 'PNG' else b'\xff\xd8\xff'):
+        return f'its name says {kind} and its bytes are not a {kind}'
+    try:
+        sent, width, height, removed, after = strip_image(kind, data)
+    except Turned:
+        return TURNED
+    except ValueError as error:  # the parsers' own fixed words, never the file's
+        return f'it is not a whole {kind} ({error})'
+    counted = {}
+    for name in removed:
+        counted[name] = counted.get(name, 0) + 1
+    said = [f'{name} {number}' for name, number in counted.items()] + ([f'{after} bytes after its end'] if after else [])
+    return {'kind': kind, 'name': IMAGE_NAMES[kind], 'data': sent, 'read': len(data), 'width': width, 'height': height,
+            'removed': ', '.join(said) or 'nothing', 'sha256': hashlib.sha256(sent).hexdigest()}
+
+
+def png_parts(data):
+    """A PNG's parts (chunks) in order, as (name, bytes), and how many bytes follow its end. ValueError when it is not
+    a whole PNG."""
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError('it does not start as a PNG')
+    parts, pos = [], len(PNG_SIGNATURE)
+    while not parts or parts[-1][0] != b'IEND':
+        if pos + 12 > len(data):
+            raise ValueError('it ends before its last part')
+        length = int.from_bytes(data[pos:pos + 4], 'big')
+        name, end = data[pos + 4:pos + 8], pos + 12 + length
+        if length > 0x7fffffff or end > len(data):
+            raise ValueError('a part runs past the end of the file')
+        if not re.fullmatch(rb'[A-Za-z]{4}', name):
+            raise ValueError('a part has a name that is not four letters')
+        if binascii.crc32(data[pos + 4:end - 4]) != int.from_bytes(data[end - 4:end], 'big'):
+            raise ValueError('a part is damaged: its checksum is wrong')
+        parts.append((name, data[pos:end]))
+        if len(parts) > IMAGE_PARTS:
+            raise ValueError('it has too many parts')
+        pos = end
+    return parts, len(data) - pos
+
+
+def strip_png(data):
+    """The parts of a PNG that draw it, where the output starts, its size, and the names of the parts removed."""
+    parts, after = png_parts(data)
+    names = [name for name, _ in parts]
+    head = parts[0][1]
+    if names[0] != b'IHDR' or len(head) != 25:
+        raise ValueError('it does not begin with its header')
+    width, height = int.from_bytes(head[8:12], 'big'), int.from_bytes(head[12:16], 'big')
+    if not (0 < width < 2 ** 31 and 0 < height < 2 ** 31) or head[17] not in (0, 2, 3, 4, 6) or head[18:20] != b'\x00\x00' or head[20] > 1:
+        raise ValueError('its header is not one a PNG can have')
+    if any(names.count(name) > 1 for name in (b'IHDR', b'PLTE', b'IEND')) or parts[-1][1] != PNG_END:
+        raise ValueError('it holds a part twice that a PNG holds once')
+    if any(name not in PNG_KEPT and name[:1].isupper() for name in names):
+        raise ValueError('it holds a part this script does not know and that is needed to show it')
+    if any(len(part) - 12 > PNG_LIMITS.get(name, len(part)) for name, part in parts):
+        raise ValueError('a part is longer than a PNG allows')
+    kept = [(name, part) for name, part in parts if name in PNG_KEPT]
+    order = [name for name, _ in kept]
+    if b'IDAT' not in order or (head[17] == 3 and b'PLTE' not in order):
+        raise ValueError('it has no picture data, or no palette for it')
+    first, last = order.index(b'IDAT'), len(order) - 1 - order[::-1].index(b'IDAT')
+    if set(order[first:last + 1]) != {b'IDAT'} or PNG_BEFORE_DATA & set(order[last:]):
+        raise ValueError('its parts are out of order')
+    removed = [name.decode('ascii') if name in PNG_NAMED else 'other' for name in names if name not in PNG_KEPT]
+    return [part for _, part in kept], PNG_SIGNATURE, width, height, removed, after
+
+
+def jpeg_parts(data):
+    """A JPEG's parts in order, as (marker, bytes), each scan's coded data inside its SOS part, and how many bytes follow
+    its end marker. ValueError when it is not a whole JPEG."""
+    if not data.startswith(b'\xff\xd8'):
+        raise ValueError('it does not start as a JPEG')
+    parts, pos = [], 2
+    while True:
+        if pos >= len(data) or data[pos] != 0xFF:
+            raise ValueError('it is damaged: a part does not start where the one before it ends')
+        while pos < len(data) and data[pos] == 0xFF:  # fill bytes may stand before any marker
+            pos += 1
+        if pos >= len(data):
+            raise ValueError('it ends before its end marker')
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD9:
+            return parts, len(data) - pos
+        if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD8:
+            raise ValueError('it holds a marker out of place')
+        if pos + 2 > len(data):
+            raise ValueError('a part runs past the end of the file')
+        length = int.from_bytes(data[pos:pos + 2], 'big')
+        if length < 2 or pos + length > len(data):
+            raise ValueError('a part runs past the end of the file')
+        part = bytes((0xFF, marker)) + data[pos:pos + length]
+        pos += length
+        if marker == 0xDA:  # the coded data runs to the first marker that is not a stuffed byte or a restart
+            start = pos
+            while True:
+                at = data.find(b'\xff', pos)
+                if at < 0 or at + 1 >= len(data):
+                    raise ValueError('it ends inside its picture data')
+                if data[at + 1] == 0x00 or 0xD0 <= data[at + 1] <= 0xD7:
+                    pos = at + 2
+                    continue
+                break
+            part += data[start:at]
+            pos = at
+        parts.append((marker, part))
+        if len(parts) > IMAGE_PARTS:
+            raise ValueError('it has too many parts')
+
+
+def adobe(marker, part):
+    """The 14-byte Adobe segment, which tells a decoder how the colours are stored, and nothing else."""
+    return marker == 0xEE and part[2:4] == b'\x00\x0e' and part[4:9] == b'Adobe'
+
+
+def exif_orientation(tiff):
+    """The Orientation in the first directory of an Exif part's TIFF block, 1 when it names none. Turned on any doubt."""
+    order = {b'II': 'little', b'MM': 'big'}.get(tiff[:2])
+    if not order or int.from_bytes(tiff[2:4], order) != 42:
+        raise Turned()
+    start = int.from_bytes(tiff[4:8], order)
+    entries = int.from_bytes(tiff[start:start + 2], order)
+    if start < 8 or len(tiff) < start + 2 + 12 * entries:
+        raise Turned()
+    for at in range(start + 2, start + 2 + 12 * entries, 12):
+        if int.from_bytes(tiff[at:at + 2], order) == 0x0112:
+            if int.from_bytes(tiff[at + 2:at + 4], order) != 3 or int.from_bytes(tiff[at + 4:at + 8], order) != 1:
+                raise Turned()
+            return int.from_bytes(tiff[at + 8:at + 10], order)
+    return 1
+
+
+def strip_jpeg(data):
+    """The parts of a JPEG that draw it, where the output starts, its size, and the names of the parts removed. Turned when
+    its Exif says it is stored turned: without Exif it would show sideways."""
+    parts, after = jpeg_parts(data)
+    markers = [marker for marker, _ in parts]
+    frames = [at for at, marker in enumerate(markers) if marker in JPEG_FRAMES]
+    if len(frames) != 1 or 0xDA not in markers or markers.index(0xDA) < frames[0] or len(parts[frames[0]][1]) < 10:
+        raise ValueError('it does not have one frame header before its picture data')
+    frame = parts[frames[0]][1]
+    height, width = int.from_bytes(frame[5:7], 'big'), int.from_bytes(frame[7:9], 'big')
+    if not (width and height):
+        raise ValueError('its frame header gives no size')
+    if any(not (marker in JPEG_KEPT or 0xE0 <= marker <= 0xEF or marker == 0xFE) for marker in markers):
+        raise ValueError('it holds a part this script does not know')
+    if any(marker == 0xE1 and part[4:10] == b'Exif\x00\x00' and exif_orientation(part[10:]) != 1 for marker, part in parts):
+        raise Turned()
+    kept = [part for marker, part in parts if marker in JPEG_KEPT or adobe(marker, part)]
+    removed = ['COM' if marker == 0xFE else f'APP{marker - 0xE0}' for marker, part in parts
+               if not (marker in JPEG_KEPT or adobe(marker, part))]
+    return kept, b'\xff\xd8', width, height, removed, after
+
+
+def strip_image(kind, data):
+    """The image rebuilt from its kept parts, checked to parse again to the same parts and to end as its type ends."""
+    kept, start, width, height, removed, after = (strip_png if kind == 'PNG' else strip_jpeg)(data)
+    out = start + b''.join(kept) + (b'' if kind == 'PNG' else b'\xff\xd9')
+    again, rest = (png_parts if kind == 'PNG' else jpeg_parts)(out)
+    if rest or [part for _, part in again] != kept or not out.endswith(PNG_END if kind == 'PNG' else b'\xff\xd9'):
+        raise ValueError('it did not come out whole')
+    return out, width, height, removed, after
+
+
+def image_lines(image, given):
+    """Facts about an image for a dry run, never its content."""
+    return [f'File: {given}', f'Type: {image["kind"]}, {image["width"]} x {image["height"]} pixels, {image["read"]} bytes as read',
+            f'Removed: {image["removed"]}', f'Posted as: {image["name"]}, {len(image["data"])} bytes, sha256 {image["sha256"][:12]}']
+
+
+def post_code(parts):
+    """A short hash over everything a post sends, every text and the exact bytes of every image as sent."""
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=True, separators=(',', ':')).encode('ascii')).hexdigest()[:16]
+
+
+def check_code(flags, code, what):
+    """Stops a --post that carries an image when its --code= is missing or is not this post's; a code without an image too."""
+    given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--code=')), None)
+    if code is None:
+        if given is not None:
+            sys.exit('Not posted: --code= is for a post that carries an image, and this one carries none.')
+        return
+    if '--post' in flags and given is None:
+        sys.exit(f'Not posted: this {what} carries an image, so --post needs --code=<code>, the post code its dry run printed.')
+    if '--post' in flags and given != code:  # the new code is never printed: a changed post needs a new dry run, shown
+        sys.exit(f'Not posted: --code= is not the post code of this {what}: the text or the image changed since that dry run. '
+                 'Run the dry run again and show it.')
+
+
 def details_text(t):
     """The Details as posted: the batch's own text, then, when the ticket has a route, the line that names it last."""
     route = t.get('route')
@@ -529,9 +791,21 @@ def problems(tickets):
             found.append(f'{t.get("id")}: "route" names one work item, like app#12 or ENG-1405, and nothing else')
         if re.search(r'^[ *_]*Tracked in:', details, re.M):
             found.append(f'{t.get("id")}: the "Tracked in" line comes from "route"; take it out of the Details')
+        attach = t.get('attach')
+        if attach is not None and not (isinstance(attach, str) and attach):
+            found.append(f'{t.get("id")}: "attach" names one PNG or JPEG file')
         if len(top) > 3500 or len(details_text(t)) > 3500:
             found.append(f'{t.get("id")}: too long for one message')
     return found
+
+
+def mark(state, attach):
+    """The dry run's word for where a ticket stands, from what the result file holds."""
+    if not state.get('details_ts'):
+        return 'to post'
+    if not attach or state.get('file_share') == 'done':
+        return 'already posted'
+    return 'posted, image to attach' if 'file_share' not in state else 'posted, image not attached: drag it in by hand'
 
 
 def post(path, flags):
@@ -543,16 +817,38 @@ def post(path, flags):
     wrong = problems(tickets)
     if wrong:
         sys.exit('Not posted:\n  ' + '\n  '.join(wrong))
+    images, refused = {}, []
+    folder = os.path.dirname(os.path.abspath(path))
+    for t in tickets:  # a relative path is read from the batch file's folder, so the reviewed batch means one file
+        if t.get('attach'):
+            found = load_image(os.path.join(folder, t['attach']))
+            if isinstance(found, str):
+                refused.append(f'{t["id"]}: {one_line(t["attach"])}: {found}')
+            else:
+                images[t['id']] = found
+    if refused:
+        sys.exit('Not posted:\n  ' + '\n  '.join(refused))
+    code = post_code(['batch', channel, [[t['id'], t['top'], details_text(t)] + ([images[t['id']]['name'], images[t['id']]['sha256']]
+                                          if t['id'] in images else [None, None]) for t in tickets]]) if images else None
+    check_code(flags, code, 'batch')
     result_path = path[:-5] + '.result.json' if path.endswith('.json') else path + '.result.json'
     done = load(result_path)
 
     if '--post' not in flags:
         for t in tickets:
-            mark = 'already posted' if done.get(t['id'], {}).get('details_ts') else 'to post'
-            print(f'--- {t["id"]} ({mark})\n{t["top"]}\n  [thread]\n{details_text(t)}\n')
-        print(f'Dry run: {count(len(tickets), "ticket")} for {channel}, nothing posted. Add --post to post.')
+            print(f'--- {t["id"]} ({mark(done.get(t["id"], {}), t.get("attach"))})\n{t["top"]}\n  [thread]\n{details_text(t)}\n')
+            if t['id'] in images:
+                shown = t['attach'] if os.path.isabs(t['attach']) else f"{t['attach']} (from the batch's folder: {os.path.join(folder, t['attach'])})"
+                print('  [image, in the thread after the Details]\n' + '\n'.join(image_lines(images[t['id']], shown)) + '\n')
+        if images:
+            print(f'Post code: {code}\nDry run: {count(len(tickets), "ticket")} and {count(len(images), "image")} for {channel}, '
+                  f'nothing posted. Add --post --code={code} to post.')
+        else:
+            print(f'Dry run: {count(len(tickets), "ticket")} for {channel}, nothing posted. Add --post to post.')
         return
 
+    if images:
+        sys.exit(f'Not posted: this version cannot upload an image yet. {NOTHING_POSTED}')
     tok = token()
     for t in tickets:
         state = done.setdefault(t['id'], {})
@@ -885,7 +1181,17 @@ def reply(ts, path, flags):
         sys.exit('Not posted: a reply needs some text, mentions nobody and fits one message.')
     if not TIMESTAMP(ts):
         sys.exit("Not posted: the first argument is the thread's timestamp, as printed by --answers or --talk (like 1700000000.000100).")
+    given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--attach=')), None)
+    image = None
+    if given is not None:
+        image = load_image(given)
+        if isinstance(image, str):
+            sys.exit(f'Not posted: {one_line(given) or "(no file named)"}: {image}.')
     channel, name = channel_id(), state_name()
+    code = post_code(['reply', channel, ts, text, image['name'], image['sha256']]) if image else None
+    check_code(flags, code, 'reply')
+    if image and '--post' in flags:
+        sys.exit(f'Not posted: this version cannot upload an image yet. {NOTHING_POSTED}')
     try:
         tok = token()
     except SystemExit:
@@ -917,7 +1223,9 @@ def reply(ts, path, flags):
         links = list(dict.fromkeys(found.group(1) or found.group(2) for found in LINK(text)))
         if links:
             print('Links in it: ' + ' '.join(links))
-        print(f'\nDry run for {channel}, nothing posted. Add --post to post.')
+        if image:
+            print('--- the image, in the thread after the reply\n' + '\n'.join(image_lines(image, given)) + f'\nPost code: {code}')
+        print(f'\nDry run for {channel}, nothing posted. Add --post{" --code=" + code if code else ""} to post.')
         return
     sent = call('chat.postMessage', tok, channel=channel, thread_ts=ts, text=text, unfurl_links=False, unfurl_media=False)
     print(f'{target}\nReplied in the thread of {ts} ({sent["ts"]}).')
@@ -1615,13 +1923,19 @@ def show_thread(ts, json_form=False):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     flags = {a for a in sys.argv[1:] if a.startswith('--')}
-    if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=')) for flag in flags):
+    if any(flag not in FLAGS and not flag.startswith(('--channel=', '--state=', '--attach=', '--code=')) for flag in flags):
         sys.exit(__doc__)
     if len(flags & {'--reply', '--close', '--reopen'}) > 1:  # one command per call: --reopen beside --close would close
         sys.exit(__doc__)
     command = next((flag for flag in ORDER if flag in flags), None)
     if (('--json' in flags and command not in ('--list', '--answers', '--talk', '--thread'))
             or (any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'))):
+        sys.exit(__doc__)
+    attaching = [flag for flag in flags if flag.startswith('--attach=')]
+    coded = [flag for flag in flags if flag.startswith('--code=')]
+    if ((attaching and (command != '--reply' or len(attaching) > 1))
+            or (coded and ('--post' not in flags or command not in (None, '--reply') or len(coded) > 1
+                           or not CODE(coded[0].split('=', 1)[1])))):
         sys.exit(__doc__)
     if '--setup' in flags:
         setup()
