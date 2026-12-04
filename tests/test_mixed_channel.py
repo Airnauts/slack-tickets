@@ -42,6 +42,34 @@ class HintTests(SlackTestCase):
         self.assertRegex(out, r'\n    > Ann Client, [^:]+:\d\d: Yes, Friday is fine\.\n')
         self.assertNotIn('No new replies.', out)
 
+    def test_a_ticket_shown_for_a_hint_alone_has_its_thread_read_for_its_route(self):
+        self.slack.respond('conversations.replies', lambda **payload: {'ok': True, 'messages': [
+            ticket(T1), {'ts': FIRST_REPLY, 'user': BOT, 'text': '*Details*\nWhat led to this.\n*Tracked in:* app#12'}]})
+        self.remember_seen({T1: FIRST_REPLY})
+        out = self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'conversations.replies', 'users.info'])
+        self.assertIn(f' | ts {T1} | route app#12\n', out)
+        self.assertIn('    > Ann Client, ', out)
+
+    def test_a_ticket_with_no_thread_shown_for_a_hint_makes_no_extra_call(self):
+        self.first = ticket(T1)
+        self.show()
+        out = self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'users.info'])
+        self.assertNotIn(' | route', out)
+
+    def test_a_hint_still_shows_under_a_ticket_with_only_its_details_and_image(self):
+        image = '1700000150.000100'
+        self.first = ticket(T1, reply_count=2, reply_users=[BOT], latest_reply=image)
+        self.show()
+        self.slack.respond('conversations.replies', lambda **payload: {'ok': True, 'messages': [
+            ticket(T1), {'ts': FIRST_REPLY, 'user': BOT, 'text': '*Details*\nWhat led to this.'},
+            {'ts': image, 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}]})
+        out = self.answers()
+        self.assertIn('    > Ann Client, ', out)
+        self.assertNotIn('file(s) attached', out)
+        self.assertFalse(any(line.startswith('    ') and not line.startswith('    >') for line in lines_of(out)), out)
+
     def test_a_hint_is_shown_once(self):
         self.answers()
         self.assertEqual(self.state()['hinted'], {T1: CHAT})
@@ -121,6 +149,21 @@ class HintTests(SlackTestCase):
         self.answers()
         self.assertIn('Yes, Friday is fine.', self.answers('--all'))
         self.assertEqual(self.state()['hinted'], {T1: CHAT})
+
+    def test_hint_names_are_looked_up_after_the_tickets_replies(self):
+        answer = '1700001600.000100'
+        self.chat = [said(CHAT, ANN, 'Yes, Friday is fine.'),
+                     ticket(T2, top('Next?'), reply_count=2, reply_users=[BOT, BEN], latest_reply=answer)]
+        self.show()
+        threads = {T1: [ticket(T1), {'ts': FIRST_REPLY, 'user': BOT, 'text': '*Details*\nWhat led to this.'}],
+                   T2: [ticket(T2, top('Next?')), {'ts': '1700001500.000100', 'user': BOT, 'text': '*Details*\nWhy.'},
+                        {'ts': answer, 'user': BEN, 'text': 'An answer'}]}
+        self.slack.respond('conversations.replies', lambda ts, **payload: {'ok': True, 'messages': threads[ts]})
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'real_name': user}})
+        self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'conversations.replies', 'users.info',
+                                                'conversations.replies', 'users.info'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [ANN, BEN])
 
     def test_a_mention_in_a_hint_is_not_looked_up(self):
         self.chat = [said(CHAT, ANN, '<@U0000000009> knows')]

@@ -8,7 +8,7 @@ import re
 import sys
 import unittest
 
-from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, TicketsTestCase
+from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, THIRD_CHANNEL, TicketsTestCase
 
 BOT = 'U0000000001'
 ANN = 'U0000000002'
@@ -18,6 +18,7 @@ APP = 'B0000000001'
 T1 = '1700000000.000100'
 T2 = '1700001000.000100'
 T3 = '1700002000.000100'
+IMAGE_TS = '1700000150.000100'
 
 TOP = '*Q: {question}*\n*Urgency:* :red_circle: Blocking · *Asked by:* {by}\n*Context:* Why it matters.'
 CLOSED_BY_US = [{'name': 'white_check_mark', 'users': [BOT], 'count': 1}]
@@ -102,6 +103,12 @@ class ListingTests(SlackTestCase):
         self.history(ticket(T1, reply_count=1, reply_users=[BOT], latest_reply='1700000100.000100'))
         line = self.listed()[1]
         self.assertIn('thread 1, no reply yet', line)
+        self.assertNotIn('NEW', line)
+
+    def test_the_authors_details_and_image_are_no_answer_and_not_new(self):
+        self.history(ticket(T1, reply_count=2, reply_users=[BOT], latest_reply=IMAGE_TS))
+        line = self.listed()[1]
+        self.assertIn('thread 2, no reply yet', line)
         self.assertNotIn('NEW', line)
 
     def test_a_reply_newer_than_what_was_seen_is_new(self):
@@ -465,6 +472,68 @@ class AnswersTests(SlackTestCase):
         self.authored_by_bots(None, None)
         self.assertIn('What led to this', self.answers())
 
+    def with_details(self, text, **extra):
+        self.thread[1] = dict(self.thread[1], text=text, **extra)
+        return self.answers('--peek')
+
+    def test_the_second_line_names_the_route(self):
+        out = self.with_details('*Details*\nWhat led to this.\n*Tracked in:* app#12')
+        self.assertRegex(out, rf' by Jo Tester \| ts {re.escape(T1)} \| route app#12\n')
+
+    def test_a_ticket_without_a_route_prints_as_it_did(self):
+        out = self.answers('--peek')
+        self.assertRegex(out, rf' by Jo Tester \| ts {re.escape(T1)}\n')
+        self.assertNotIn('route', out)
+
+    def test_the_route_comes_before_the_posters_name(self):
+        self.history(ticket(T1, user=ANN, bot_id=None, reply_count=3, reply_users=[BOT, ANN, BEN], latest_reply=self.latest))
+        self.thread[1] = dict(self.thread[1], user=ANN, text='*Details*\nx\n*Tracked in:* ENG-1405')
+        self.assertIn(f" | ts {T1} | route ENG-1405 | posted from a person's account (Ann Client)\n", self.answers())
+
+    def test_a_route_line_without_bold_reads_as_a_route(self):
+        out = self.with_details('Details\nWhat led to this.\nTracked in: ENG-1405')
+        self.assertIn(f' | ts {T1} | route ENG-1405\n', out)
+
+    def test_a_route_line_in_someone_elses_reply_is_ignored(self):
+        self.thread[2] = dict(self.thread[2], text='*Details*\n*Tracked in:* ENG-9')
+        out = self.with_details('*Details*\nWhat led to this.')
+        self.assertNotIn(' | route', out)
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
+
+    def test_a_route_line_that_is_not_the_last_line_is_ignored(self):
+        out = self.with_details('*Details*\n*Tracked in:* app#12\nMore words.')
+        self.assertNotIn(' | route', out)
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
+
+    def test_a_route_line_with_more_words_or_an_invalid_route_is_no_route(self):
+        for line in ('*Tracked in:* app#12 please', '*Tracked in:* eng-9', '*Tracked in:* ', 'Tracked in app#12', '*Tracked in:*  app#12',
+                     '*Tracked in:* app#12 and app#13', '*Tracked in:* https://github.com/acme/app/pull/12', 'See *Tracked in:* app#12',
+                     '*Tracked in:* app #1', '*Tracked in:* app\u200b#1', ' *Tracked in:* app#12', '\t*Tracked in:* app#12',
+                     '\u00a0Tracked in: app#12', '\u200b*Tracked in:* app#12', '  Tracked in: ENG-1', '*Tracked in:* --x#1'):
+            with self.subTest(line=line):
+                self.assertNotIn(' | route', self.with_details(f'*Details*\nWhat led.\n{line}'))
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led.\n*Tracked in:* app#12'))
+
+    def test_the_route_is_read_from_the_authors_first_details_only(self):
+        update = {'ts': '1700000150.000100', 'user': BOT, 'text': '*Update* (Jo, today): moved.\n*Tracked in:* app#99'}
+        self.thread.insert(2, update)
+        self.assertNotIn(' | route', self.with_details('*Details*\nWhat led to this.'))
+        update['text'] = 'Details\nOnce more.\n*Tracked in:* app#99'
+        self.assertNotIn(' | route', self.with_details('*Details*\nWhat led to this.'))
+        self.assertIn(' | route app#12\n', self.with_details('*Details*\nWhat led to this.\n*Tracked in:* app#12'))
+
+    def test_a_route_line_with_hidden_characters_or_a_link_reads_as_seen(self):
+        self.assertIn(' | route socket.io#5\n', self.with_details('*Details*\nx\n*Tracked in:* <http://socket.io|socket.io>#5'))
+        self.assertIn(' | route app#1\n', self.with_details('*Details*\nx\n*Tracked in:* app#1\u200b'))
+        self.assertIn(' | route app#1\n', self.with_details('*Details*\nx\n*Tracked in:* app#1\n\n'))
+
+    def test_details_from_another_bot_gives_no_route(self):
+        self.authored_by_bots('B0000000001', 'B0000000002')
+        self.thread[1]['text'] = '*Details*\nWhat led.\n*Tracked in:* app#12'
+        self.assertNotIn(' | route', self.answers('--peek'))
+        self.thread[1]['bot_id'] = 'B0000000001'
+        self.assertIn(' | route app#12\n', self.answers('--peek'))
+
     def test_an_old_format_ticket_and_its_plain_details(self):
         latest = '1700000200.000100'
         parent = ticket(T1, OLD_TOP.format(question='Can we ship on Friday?'), reply_count=2, reply_users=[BOT, ANN],
@@ -499,6 +568,90 @@ class AnswersTests(SlackTestCase):
         self.slack.calls.clear()
         self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
         self.assertEqual(self.slack.made('conversations.replies'), [])
+
+    def details_and_image(self, *between, **image):
+        """The ticket's thread as the script leaves it: its Details, then the image it shared (changed by image), with
+        whatever else between them."""
+        shared = dict({'ts': IMAGE_TS, 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}, **image)
+        self.thread = [ticket(T1), self.thread[1], *between, shared]
+        self.history(ticket(T1, reply_count=len(self.thread) - 1, reply_users=sorted({m['user'] for m in self.thread[1:] if m.get('user')}),
+                            latest_reply=self.thread[-1]['ts']))
+
+    def test_the_tickets_image_after_its_details_is_not_a_reply(self):
+        self.details_and_image()
+        out = self.answers()
+        self.assertEqual(lines_of(out), ['No new replies.', '1 ticket open.'])
+
+    def test_the_tickets_image_is_not_shown_under_all_either(self):
+        self.details_and_image()
+        out = self.answers('--all')
+        self.assertIn('[open] Q: Can we ship on Friday?', out)
+        self.assertNotIn('file(s) attached', out)
+        self.assertNotIn(f'    {BOT}', out)
+
+    def test_an_image_from_the_app_without_a_user_is_the_tickets_when_its_bot_is_the_authors(self):
+        self.details_and_image(user=None, bot_id=APP)
+        del self.thread[-1]['user']
+        self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
+
+    def test_the_tickets_image_is_known_by_the_name_the_script_gives_it(self):
+        for files in ([{'name': 'image-1.png'}], [{'name': 'image-1.jpg'}], [{'title': 'image-1.png'}], [{'name': 'x.png', 'title': 'image-1.jpg'}]):
+            with self.subTest(files=files):
+                self.details_and_image(files=files)
+                self.assertEqual(lines_of(self.answers('--peek')), ['No new replies.', '1 ticket open.'])
+
+    def test_an_image_with_only_blanks_for_text_is_still_the_tickets(self):
+        self.details_and_image(text=' \n  ')
+        self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
+
+    def test_a_ticket_with_only_its_details_and_image_has_no_new_replies_and_is_not_read_again(self):
+        self.details_and_image()
+        self.answers()
+        self.assertEqual(self.state()['seen'], {T1: IMAGE_TS})
+        self.slack.calls.clear()
+        self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
+        self.assertEqual(self.slack.made('conversations.replies'), [])
+
+    def test_an_answer_after_the_image_shows_and_the_image_does_not(self):
+        self.details_and_image()
+        self.thread.append({'ts': '1700000200.000100', 'user': ANN, 'text': 'Friday is fine.'})
+        self.history(ticket(T1, reply_count=3, reply_users=[BOT, ANN], latest_reply='1700000200.000100'))
+        out = self.answers()
+        self.assertIn('Ann Client, ', out)
+        self.assertIn('Friday is fine.', out)
+        self.assertNotIn('file(s) attached', out)
+
+    def test_an_image_that_is_not_the_tickets_own_is_shown_as_a_reply(self):
+        ann_in_between = {'ts': '1700000120.000100', 'user': ANN, 'text': 'Looking.'}
+        again = {'ts': '1700000130.000100', 'user': BOT, 'text': 'Details\nOnce more.'}
+        cases = {
+            'not directly after the Details': ((ann_in_between,), {}, '[1 file(s) attached]'),
+            'a second Details before it': ((ann_in_between, again), {}, '[1 file(s) attached]'),
+            'with text': ((), {'text': 'Here it is'}, 'Here it is [1 file(s) attached]'),
+            'two files': ((), {'files': [{'name': 'a.png'}, {'name': 'b.png'}]}, '[2 file(s) attached]'),
+            'a name of its own': ((), {'files': [{'name': 'screenshot.png'}]}, '[1 file(s) attached]'),
+            'a name that only starts like the scripts': ((), {'files': [{'name': 'image-1.png.exe'}]}, '[1 file(s) attached]'),
+            'a file with no name': ((), {'files': [{'id': 'F1'}]}, '[1 file(s) attached]'),
+            'a file that is not a dict': ((), {'files': ['image-1.png']}, '[1 file(s) attached]'),
+            'a name that is not text': ((), {'files': [{'name': ['image-1.png'], 'title': {'a': 1}}]}, '[1 file(s) attached]'),
+            'from a person': ((), {'user': ANN}, '[1 file(s) attached]'),
+            'from another app': ((), {'user': None, 'bot_id': 'B0000000002'}, '[1 file(s) attached]'),
+            'with no files': ((), {'files': []}, f'    {BOT}, '),
+            'with no files key': ((), {'files': None}, f'    {BOT}, '),
+        }
+        for why, (between, image, shown) in cases.items():
+            with self.subTest(why=why):
+                self.details_and_image(*between, **image)
+                if image.get('user', 0) is None:
+                    del self.thread[-1]['user']
+                if 'files' in image and image['files'] is None:
+                    del self.thread[-1]['files']
+                self.assertIn(shown, self.answers('--peek'))
+
+    def test_an_image_with_no_details_before_it_is_shown(self):
+        self.thread = [ticket(T1), {'ts': IMAGE_TS, 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}]
+        self.history(ticket(T1, reply_count=1, reply_users=[BOT], latest_reply=IMAGE_TS))
+        self.assertIn('[1 file(s) attached]', self.answers())
 
     def test_a_thread_served_in_two_pages_is_read_to_its_end(self):
         pages = {None: {'ok': True, 'messages': self.thread[:2], 'response_metadata': {'next_cursor': 'page2'}},
@@ -591,6 +744,17 @@ class AnswersTests(SlackTestCase):
     def test_a_name_is_looked_up_once(self):
         self.answers()
         self.assertEqual(sorted(p['user'] for p in self.slack.made('users.info')), [ANN, BEN])
+
+    def test_the_calls_of_a_run_keep_their_order(self):
+        self.answers()
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'conversations.replies', 'users.info', 'users.info'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [BEN, ANN])
+
+    def test_a_person_posted_tickets_poster_is_looked_up_before_its_replies(self):
+        self.history(ticket(T1, top() + ' <@U0000000003>', user=ANN, bot_id=None, reply_count=3, reply_users=[BOT, ANN, BEN],
+                            latest_reply=self.latest))
+        self.answers()
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [BEN, ANN, BOT])
 
     def test_a_name_without_a_profile_falls_back_to_the_id(self):
         self.thread[2]['user'] = 'U0000000009'
@@ -835,7 +999,8 @@ class PostTests(SlackTestCase):
         self.write_json('batch.result.json', {'ship-friday': {'ts': T1, 'details_ts': T2}, 'wording': {'ts': T3}})
         out = self.run_main(path).out
         self.assertIn('--- ship-friday (already posted)', out)
-        self.assertIn('--- wording (to post)', out)
+        self.assertIn(f'--- wording (top posted at {T3}; to post: Details)', out)
+        self.assertIn('--- ship-friday (already posted)', out)
 
     def test_problems_names_each_refusal(self):
         good = {'id': 'a', 'top': top(), 'details': 'Some details'}
@@ -911,7 +1076,8 @@ class PostTests(SlackTestCase):
         self.assertEqual(sent[0], {'channel': CHANNEL, 'text': top(), 'unfurl_links': False, 'unfurl_media': False})
         self.assertEqual(sent[1]['thread_ts'], '1700000001.000100')
         self.assertEqual(sent[1]['text'], '*Details*\nWhat led to this.')
-        self.assertEqual(sent[1]['channel'], OTHER_CHANNEL)  # the conversation id Slack answered with
+        self.assertEqual([p['channel'] for p in sent], [CHANNEL] * 4)
+        self.assertEqual([p['channel'] for p in self.slack.made('chat.getPermalink')], [CHANNEL] * 2)
         self.assertNotIn('thread_ts', sent[2])
         self.assertEqual(sent[3]['thread_ts'], '1700000003.000100')
         self.assertEqual(self.sleeps.call_count, 4)
@@ -922,11 +1088,23 @@ class PostTests(SlackTestCase):
         result = self.run_main(path, '--post')
         saved = self.read_json('batch.result.json')
         self.assertEqual(saved['ship-friday'], {
-            'ts': '1700000001.000100', 'channel': OTHER_CHANNEL, 'details_ts': '1700000002.000100',
-            'link': 'https://example.com/C1111111111/p1700000001.000100'})
+            'ts': '1700000001.000100', 'channel': CHANNEL, 'details_ts': '1700000002.000100',
+            'link': 'https://example.com/C0000000000/p1700000001.000100'})
         self.assertEqual(sorted(saved), ['ship-friday', 'wording'])
-        self.assertIn('ship-friday: https://example.com/C1111111111/p1700000001.000100\n', result.out)
+        self.assertIn('ship-friday: https://example.com/C0000000000/p1700000001.000100\n', result.out)
         self.assertEqual(lines_of(result.out)[-1], f'Posted 2 tickets. Results: {os.path.join(self.tmp, "batch.result.json")}')
+
+    def test_what_slack_answers_for_the_conversation_is_neither_where_a_ticket_goes_nor_what_is_recorded(self):
+        self.fake_post()
+        path = self.batch()
+        self.assertIsNone(self.run_main(path, '--post').code)
+        self.assertEqual({record['channel'] for record in self.read_json('batch.result.json').values()}, {CHANNEL})
+        self.slack.calls.clear()
+        again = self.run_main(path, '--post')
+        self.assertIsNone(again.code)
+        self.assertEqual(self.slack.calls, [])
+        self.assertIn('Posted 2 tickets.', again.out)
+        self.assertIn('--- ship-friday (already posted)', self.run_main(path).out)
 
     def test_a_second_run_posts_nothing_again(self):
         self.fake_post()
@@ -942,13 +1120,13 @@ class PostTests(SlackTestCase):
         self.fake_post()
         path = self.batch()
         self.write_json('batch.result.json', {
-            'ship-friday': {'ts': T1, 'channel': OTHER_CHANNEL, 'details_ts': T2, 'link': 'https://example.com/x'},
-            'wording': {'ts': T3, 'channel': OTHER_CHANNEL}})
+            'ship-friday': {'ts': T1, 'channel': CHANNEL, 'details_ts': T2, 'link': 'https://example.com/x'},
+            'wording': {'ts': T3, 'channel': CHANNEL}})
         self.run_main(path, '--post')
         sent = self.slack.made('chat.postMessage')
         self.assertEqual(len(sent), 1)
         self.assertEqual((sent[0]['channel'], sent[0]['thread_ts'], sent[0]['text']),
-                         (OTHER_CHANNEL, T3, '*Details*\nThe words.'))
+                         (CHANNEL, T3, '*Details*\nThe words.'))
         self.assertEqual([p['message_ts'] for p in self.slack.made('chat.getPermalink')], [T3])
 
     def test_a_batch_without_a_json_name_gets_a_result_name_appended(self):
@@ -969,6 +1147,127 @@ class PostTests(SlackTestCase):
         result = self.run_main(self.batch(), '--post')
         self.assertEqual(result.code, 'chat.postMessage: ratelimited')
         self.assertEqual(self.read_json('batch.result.json'), {'ship-friday': {'ts': '1700000001.000100', 'channel': CHANNEL}})
+
+
+    def test_problems_wants_every_id_to_be_a_non_empty_string(self):
+        good = {'top': top(), 'details': 'x'}
+        for odd in (7, 1.5, True, ['a'], {'a': 1}, '', None):
+            with self.subTest(id=odd):
+                self.assertIn('every ticket needs its own id', self.tickets.problems([dict(good, id=odd), dict(good, id='b')]))
+        self.assertIn('every ticket needs its own id', self.tickets.problems([dict(good, id=7), dict(good, id='7')]))
+
+    def test_a_recorded_channel_other_than_this_runs_stops_the_run_before_any_call(self):
+        path = self.batch()
+        result = os.path.join(self.tmp, 'batch.result.json')
+
+        def refusal(who):
+            return (f'Not posted: {result} holds {who} that this run cannot trust: it names another channel, or a timestamp that is not one. '
+                    'If the batch was posted to another channel, run it for that channel. '
+                    'Do not move the file away unless every ticket in it should be posted again.')
+        planted = {'another channel': {'ts': T1, 'channel': THIRD_CHANNEL}, 'a channel that is a list': {'ts': T1, 'channel': [CHANNEL]},
+                   'a channel that is a number': {'ts': T1, 'channel': 7}, 'a channel that is null': {'ts': T1, 'channel': None},
+                   'a ts that is not one': {'ts': 'x'}, 'a ts that is a number': {'ts': 1700000000.0001},
+                   'a ts that is empty': {'ts': ''}, 'a ts that is null': {'ts': None}, 'a ts that is a list': {'ts': [T1]},
+                   'a details_ts that is not one': {'ts': T1, 'details_ts': '1700000000'},
+                   'a details_ts with a newline': {'ts': T1, 'details_ts': T2 + '\n'},
+                   'a details_ts that is a number': {'ts': T1, 'details_ts': 5}, 'a record that is a list': [T1],
+                   'a record that is text': T1, 'a record that is null': None, 'a details_ts without a ts': {'details_ts': T2},
+                   'a details_ts without a ts, in this channel': {'details_ts': T2, 'channel': CHANNEL}}
+        for why, record in planted.items():
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    self.write_json('batch.result.json', {'ship-friday': record})
+                    outcome = self.run_main(path, *flags)
+                    self.assertEqual((outcome.code, outcome.out), (refusal('a record for ship-friday'), ''))
+                    self.assertEqual(self.slack.calls, [])
+                    self.assertEqual(self.read_json('batch.result.json'), {'ship-friday': record})
+
+    def test_a_result_file_that_is_not_an_object_stops_the_run_the_same_way(self):
+        path = self.batch([{'id': 'a', 'top': top(), 'details': 'x'}])
+        for text in ('[]', '"x"', '5', 'null'):
+            with self.subTest(text=text):
+                self.write('batch.result.json', text)
+                outcome = self.run_main(path, '--post')
+                self.assertTrue(outcome.code.startswith('Not posted: ') and ' holds a record for a that this run cannot trust' in outcome.code,
+                                outcome.code)
+                self.assertEqual(self.slack.calls, [])
+
+    def test_the_refusal_prints_one_cleaned_line_and_counts_when_there_are_several_records(self):
+        path = self.batch([{'id': 'a\x1b[31m\nb', 'top': top(), 'details': 'x'}, {'id': 'c', 'top': top('Next?'), 'details': 'x'}])
+        self.write_json('batch.result.json', {'a\x1b[31m\nb': {'ts': 'x'}, 'c': {'ts': T1}})
+        code = self.run_main(path, '--post').code
+        self.assertNotRegex(code, '[\x1b\n]')
+        self.assertIn(' holds a record for a [31m b that this run cannot trust: ', code)
+        self.write_json('batch.result.json', {'a\x1b[31m\nb': {'ts': 'x'}, 'c': {'ts': 'y'}})
+        code = self.run_main(path, '--post').code
+        self.assertNotRegex(code, '[\x1b\n]')
+        self.assertIn(' holds 2 records that this run cannot trust: ', code)
+        self.assertEqual(self.slack.calls, [])
+
+    def test_a_record_with_this_runs_channel_and_a_real_timestamp_is_trusted(self):
+        self.fake_post()
+        path = self.batch()
+        self.write_json('batch.result.json', {'ship-friday': {'ts': T1, 'channel': CHANNEL, 'details_ts': T2, 'link': 'https://acme.slack.com/archives/C0000000000/p1700000000000100'}})
+        self.assertIsNone(self.run_main(path, '--post').code)
+        self.assertEqual(self.slack.made('chat.postMessage')[0]['channel'], CHANNEL)
+
+    def route_problems(self, route):
+        return self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'Some details', 'route': route}])
+
+    def test_a_route_is_valid_only_in_its_two_forms(self):
+        good = ['app#12', 'slack-tickets#882', 'a.b_c-d#1', 'x' * 64 + '#1', 'app#9999999', 'ENG-1405', 'AB-1', 'A1-2',
+                'ABCDEFGHIJ-1', 'a#1', '9app#1', 'socket.io#5', 'a' + '-' * 63 + '#1', '.github#3', '_tools#4', '.hidden#1', '_x#1',
+                '.-a#1', '_.a#1', '.' * 63 + 'a#1', 'MY_PROJ-12', 'A_-1', 'A' + '_' * 9 + '-1', 'A1_B2-7']
+        bad = ['x' * 65 + '#1', '#12', 'app#', 'app 12', 'app#12 ', ' app#12', 'app#12\n', 'eng-1405', 'E-1', '1ENG-2',
+               'ABCDEFGHIJK-1', 'ENG-1405x', 'app#12345678', 'https://github.com/acme/app/pull/12', 'acme/app#12',
+               '<@U0000000001>', 'app#\uff11\uff12', '\uff25NG-1', 'app#12\u200b', 'ENG\u20101405', '', 'app#1#2', '12',
+               ['app#1'], 'app#0', 'app#007', 'ENG-0', 'ENG-01', 12, True, '--post#1', '-x#1', '..#1', '.#1', '-#1', '._#1', '_#1',
+               '__#1', '...#1', '._-#1', '.' * 64 + 'a#1', '_PROJ-1', 'MY_PROJ-', 'MY-PROJ-12', 'ENG_1405', 'A' + '_' * 10 + '-1', 'a_b-1']
+        for route in good:
+            with self.subTest(good=route):
+                self.assertEqual(self.route_problems(route), [])
+        for route in bad:
+            with self.subTest(bad=route):
+                found = self.route_problems(route)
+                self.assertEqual(len(found), 1, found)
+                self.assertEqual(found[0], 'a: "route" names one work item, like app#12 or ENG-1405, and nothing else')
+
+    def test_no_route_is_no_problem(self):
+        self.assertEqual(self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'Some details'}]), [])
+        self.assertEqual(self.route_problems(None), [])
+
+    def test_a_tracked_in_line_written_in_the_details_is_refused(self):
+        for line in ('*Tracked in:* app#12', 'Tracked in: app#12', '_Tracked in:_ app#12', ' * Tracked in: app#12'):
+            for route in (None, 'ENG-1'):
+                with self.subTest(line=line, route=route):
+                    found = self.tickets.problems([{'id': 'a', 'top': top(), 'details': f'*Details*\n{line}', 'route': route}])
+                    self.assertEqual(found, ['a: the "Tracked in" line comes from "route"; take it out of the Details'])
+        self.assertEqual(self.tickets.problems([{'id': 'a', 'top': top(), 'details': 'It was Tracked in: our tool.'}]), [])
+
+    def test_the_route_line_counts_toward_the_length(self):
+        details = 'x' * 3480
+        self.assertEqual(self.tickets.problems([{'id': 'a', 'top': top(), 'details': details}]), [])
+        found = self.tickets.problems([{'id': 'a', 'top': top(), 'details': details, 'route': 'app#12'}])
+        self.assertEqual(found, ['a: too long for one message'])
+
+    def test_a_dry_run_shows_the_details_with_the_route_line_last(self):
+        path = self.batch([{'id': 'a', 'top': top(), 'details': '*Details*\nWhat led to this.\n\n', 'route': 'app#12'},
+                           {'id': 'b', 'top': top('Next?'), 'details': '*Details*\nThe words.'}])
+        out = self.run_main(path).out
+        self.assertIn('--- a (to post)\n' + top() + '\n  [thread]\n*Details*\nWhat led to this.\n*Tracked in:* app#12\n\n', out)
+        self.assertIn('--- b (to post)\n' + top('Next?') + '\n  [thread]\n*Details*\nThe words.\n\n', out)
+        self.assertEqual(self.slack.calls, [])
+
+    def test_posting_sends_the_route_as_the_details_last_line(self):
+        self.fake_post()
+        path = self.batch([{'id': 'a', 'top': top(), 'details': '*Details*\nWhat led to this.', 'route': 'app#12'},
+                           {'id': 'b', 'top': top('Next?'), 'details': '*Details*\nThe words.\n', 'route': 'ENG-1405'},
+                           {'id': 'c', 'top': top('Last?'), 'details': '*Details*\nNo route.\n'}])
+        self.assertIsNone(self.run_main(path, '--post').code)
+        sent = self.slack.made('chat.postMessage')
+        self.assertEqual([sent[1]['text'], sent[3]['text'], sent[5]['text']],
+                         ['*Details*\nWhat led to this.\n*Tracked in:* app#12', '*Details*\nThe words.\n*Tracked in:* ENG-1405',
+                          '*Details*\nNo route.\n'])
 
 
 class MainTests(SlackTestCase):
@@ -1058,9 +1357,47 @@ class MainTests(SlackTestCase):
     def test_check_says_the_channel_and_whose_token_without_printing_it(self):
         self.slack.respond('auth.test', {'ok': True, 'user': 'tickets', 'team': 'Acme', 'bot_id': 'B0000000001'})
         result = self.run_main('--check')
-        self.assertEqual(result.out, f'Channel {CHANNEL}.\nPosting as tickets in Acme (a bot)\n')
+        self.assertEqual(result.out, f'Channel {CHANNEL}.\nPosting as tickets in Acme (a bot)\n'
+                                     'Attaching images: not known, Slack did not say which scopes the app has.\n')
         self.assertNotIn('xoxb-test', result.out)
         self.assertEqual(self.slack.calls[0].tok, 'xoxb-test')
+
+    def check_with_scopes(self, scopes):
+        self.slack.respond('auth.test', {'ok': True, 'user': 'tickets', 'team': 'Acme', 'bot_id': 'B0000000001'})
+        if scopes is not None:
+            self.slack.headers['auth.test'] = {'x-oauth-scopes': scopes}
+        result = self.run_main('--check')
+        self.assertIsNone(result.code)
+        self.assertEqual(self.slack.methods(), ['auth.test'])
+        return result.out.splitlines()
+
+    def test_check_says_images_can_be_attached_when_files_write_is_among_the_scopes(self):
+        for scopes in ('chat:write,files:write', 'chat:write, files:write, users:read', 'files:write'):
+            with self.subTest(scopes=scopes):
+                self.slack.calls.clear()
+                lines = self.check_with_scopes(scopes)
+                self.assertEqual(lines[2:], ['Attaching images: yes.'])
+
+    def test_check_says_images_cannot_be_attached_when_files_write_is_not_among_the_scopes(self):
+        for scopes in ('chat:write', 'chat:write,files:read', 'files:writes', 'xfiles:write', 'files:write:x', 'FILES:WRITE', ''):
+            with self.subTest(scopes=scopes):
+                self.slack.calls.clear()
+                lines = self.check_with_scopes(scopes)
+                self.assertEqual(lines[2:], ['Attaching images: no, the app lacks files:write. tickets.py --setup says how to add it.'])
+
+    def test_check_says_it_does_not_know_when_slack_names_no_scopes(self):
+        self.assertEqual(self.check_with_scopes(None)[2:], ['Attaching images: not known, Slack did not say which scopes the app has.'])
+        for header in (['chat:write'], 5):
+            with self.subTest(header=header):
+                self.slack.calls.clear()
+                self.assertEqual(self.check_with_scopes(header)[2:],
+                                 ['Attaching images: not known, Slack did not say which scopes the app has.'])
+
+    def test_check_never_prints_the_scopes_header(self):
+        out = '\n'.join(self.check_with_scopes('chat:write,SECRET-WORD\nforged line,files:write'))
+        self.assertNotIn('SECRET-WORD', out)
+        self.assertNotIn('forged line', out)
+        self.assertEqual(len(out.splitlines()), 3)
 
     def test_no_arguments_print_the_usage(self):
         result = self.run_main()
