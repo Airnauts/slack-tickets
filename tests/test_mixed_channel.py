@@ -58,6 +58,18 @@ class HintTests(SlackTestCase):
         self.assertEqual(self.slack.methods(), ['conversations.history', 'users.info'])
         self.assertNotIn(' | route', out)
 
+    def test_a_hint_still_shows_under_a_ticket_with_only_its_details_and_image(self):
+        image = '1700000150.000100'
+        self.first = ticket(T1, reply_count=2, reply_users=[BOT], latest_reply=image)
+        self.show()
+        self.slack.respond('conversations.replies', lambda **payload: {'ok': True, 'messages': [
+            ticket(T1), {'ts': FIRST_REPLY, 'user': BOT, 'text': '*Details*\nWhat led to this.'},
+            {'ts': image, 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}]})
+        out = self.answers()
+        self.assertIn('    > Ann Client, ', out)
+        self.assertNotIn('file(s) attached', out)
+        self.assertFalse(any(line.startswith('    ') and not line.startswith('    >') for line in lines_of(out)), out)
+
     def test_a_hint_is_shown_once(self):
         self.answers()
         self.assertEqual(self.state()['hinted'], {T1: CHAT})

@@ -265,6 +265,50 @@ class AnswersJsonTests(JsonTestCase):
         self.assertEqual([t['route'] for t in doc['tickets']], ['ENG-1405', None])
         self.assertEqual(re.findall(r'\| ts \d{10}\.\d{6}(?: \| route (\S+))?', prose), ['ENG-1405', ''])
 
+    def shared_image(self, number, **extra):
+        """The image the script shares into a ticket's thread: one file, no text, from the ticket's author."""
+        return dict({'ts': r(number), 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}, **extra)
+
+    def test_the_tickets_image_after_its_details_is_not_in_the_json(self):
+        self.add(ticket(T1), {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhat led to this.'}, self.shared_image(2))
+        self.assertEqual(self.answers_doc()['tickets'], [])
+        self.assertEqual(self.read_json(STATE)['seen'], {T1: r(2)})
+        doc = self.answers_doc('--all')
+        self.assertEqual([t['replies'] for t in doc['tickets']], [[]])
+
+    def test_an_answer_after_the_image_is_the_only_reply_in_the_json(self):
+        self.add(ticket(T1), {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhat led to this.'}, self.shared_image(2),
+                 said(r(3), ANN, 'Friday is fine.'))
+        replies = self.answers_doc()['tickets'][0]['replies']
+        self.assertEqual([(m['name'], m['text'], m['files']) for m in replies], [('Ann Client', 'Friday is fine.', [])])
+
+    def test_an_image_that_is_not_the_tickets_own_is_a_reply_in_the_json(self):
+        details = {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhat led to this.'}
+        cases = {
+            'not directly after the Details': ([said(r(2), ANN, 'Looking.'), self.shared_image(3)], 2),
+            'with text': ([self.shared_image(2, text='Here it is')], 1),
+            'two files': ([self.shared_image(2, files=[{'name': 'a.png'}, {'name': 'b.png'}])], 1),
+            'from a person': ([self.shared_image(2, user=ANN)], 1),
+            'from another app': ([dict(self.shared_image(2), user=None, bot_id=OTHER_APP)], 1),
+        }
+        for why, (later, shown) in cases.items():
+            with self.subTest(why=why):
+                self.reset()
+                self.add(ticket(T1), dict(details), *later)
+                replies = self.answers_doc('--peek')['tickets'][0]['replies']
+                self.assertEqual(len(replies), shown)
+                self.assertTrue(replies[-1]['files'] or replies[-1]['text'])
+                self.assertIn(self.run_main('--answers', '--peek').out.count('file(s) attached'), (1, 2))
+
+    def test_the_images_of_the_json_and_the_plain_output_agree(self):
+        self.add(ticket(T1), {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhat led to this.'}, self.shared_image(2),
+                 said(r(3), ANN, 'Friday is fine.'), self.shared_image(4, user=ANN))
+        prose = self.run_main('--answers', '--all', '--peek').out
+        replies = self.answers_doc('--all', '--peek')['tickets'][0]['replies']
+        self.assertEqual([m['name'] for m in replies], ['Ann Client', 'Ann Client'])
+        self.assertEqual(prose.count('file(s) attached'), 1)
+        self.assertEqual([bool(m['files']) for m in replies], [False, True])
+
     def test_the_replies_and_the_hint_are_those_of_the_plain_output(self):
         self.fill_channel()
         first, closed, person = self.answers_doc('--all')['tickets']

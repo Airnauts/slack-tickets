@@ -18,6 +18,8 @@ APP = 'B0000000001'
 T1 = '1700000000.000100'
 T2 = '1700001000.000100'
 T3 = '1700002000.000100'
+DETAILS_TS = '1700000100.000100'
+IMAGE_TS = '1700000150.000100'
 
 TOP = '*Q: {question}*\n*Urgency:* :red_circle: Blocking · *Asked by:* {by}\n*Context:* Why it matters.'
 CLOSED_BY_US = [{'name': 'white_check_mark', 'users': [BOT], 'count': 1}]
@@ -102,6 +104,12 @@ class ListingTests(SlackTestCase):
         self.history(ticket(T1, reply_count=1, reply_users=[BOT], latest_reply='1700000100.000100'))
         line = self.listed()[1]
         self.assertIn('thread 1, no reply yet', line)
+        self.assertNotIn('NEW', line)
+
+    def test_the_authors_details_and_image_are_no_answer_and_not_new(self):
+        self.history(ticket(T1, reply_count=2, reply_users=[BOT], latest_reply=IMAGE_TS))
+        line = self.listed()[1]
+        self.assertIn('thread 2, no reply yet', line)
         self.assertNotIn('NEW', line)
 
     def test_a_reply_newer_than_what_was_seen_is_new(self):
@@ -560,6 +568,79 @@ class AnswersTests(SlackTestCase):
         self.slack.calls.clear()
         self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
         self.assertEqual(self.slack.made('conversations.replies'), [])
+
+    def details_and_image(self, *between, **image):
+        """The ticket's thread as the script leaves it: its Details, then the image it shared (changed by image), with
+        whatever else between them."""
+        shared = dict({'ts': IMAGE_TS, 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}, **image)
+        self.thread = [ticket(T1), self.thread[1], *between, shared]
+        self.history(ticket(T1, reply_count=len(self.thread) - 1, reply_users=sorted({m['user'] for m in self.thread[1:] if m.get('user')}),
+                            latest_reply=self.thread[-1]['ts']))
+
+    def test_the_tickets_image_after_its_details_is_not_a_reply(self):
+        self.details_and_image()
+        out = self.answers()
+        self.assertEqual(lines_of(out), ['No new replies.', '1 ticket open.'])
+
+    def test_the_tickets_image_is_not_shown_under_all_either(self):
+        self.details_and_image()
+        out = self.answers('--all')
+        self.assertIn('[open] Q: Can we ship on Friday?', out)
+        self.assertNotIn('file(s) attached', out)
+        self.assertNotIn(f'    {BOT}', out)
+
+    def test_an_image_from_the_app_without_a_user_is_the_tickets_when_its_bot_is_the_authors(self):
+        self.details_and_image(user=None, bot_id=APP)
+        del self.thread[-1]['user']
+        self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
+
+    def test_an_image_with_only_blanks_for_text_is_still_the_tickets(self):
+        self.details_and_image(text=' \n  ')
+        self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
+
+    def test_a_ticket_with_only_its_details_and_image_has_no_new_replies_and_is_not_read_again(self):
+        self.details_and_image()
+        self.answers()
+        self.assertEqual(self.state()['seen'], {T1: IMAGE_TS})
+        self.slack.calls.clear()
+        self.assertEqual(lines_of(self.answers()), ['No new replies.', '1 ticket open.'])
+        self.assertEqual(self.slack.made('conversations.replies'), [])
+
+    def test_an_answer_after_the_image_shows_and_the_image_does_not(self):
+        self.details_and_image()
+        self.thread.append({'ts': '1700000200.000100', 'user': ANN, 'text': 'Friday is fine.'})
+        self.history(ticket(T1, reply_count=3, reply_users=[BOT, ANN], latest_reply='1700000200.000100'))
+        out = self.answers()
+        self.assertIn('Ann Client, ', out)
+        self.assertIn('Friday is fine.', out)
+        self.assertNotIn('file(s) attached', out)
+
+    def test_an_image_that_is_not_the_tickets_own_is_shown_as_a_reply(self):
+        ann_in_between = {'ts': '1700000120.000100', 'user': ANN, 'text': 'Looking.'}
+        again = {'ts': '1700000130.000100', 'user': BOT, 'text': 'Details\nOnce more.'}
+        cases = {
+            'not directly after the Details': ((ann_in_between,), {}, '[1 file(s) attached]'),
+            'a second Details before it': ((ann_in_between, again), {}, '[1 file(s) attached]'),
+            'with text': ((), {'text': 'Here it is'}, 'Here it is [1 file(s) attached]'),
+            'two files': ((), {'files': [{'name': 'a.png'}, {'name': 'b.png'}]}, '[2 file(s) attached]'),
+            'from a person': ((), {'user': ANN}, '[1 file(s) attached]'),
+            'from another app': ((), {'user': None, 'bot_id': 'B0000000002'}, '[1 file(s) attached]'),
+            'with no files': ((), {'files': []}, f'    {BOT}, '),
+            'with no files key': ((), {'files': None}, f'    {BOT}, '),
+        }
+        for why, (between, image, shown) in cases.items():
+            with self.subTest(why=why):
+                self.details_and_image(*between, **image)
+                if image.get('user', 0) is None:
+                    del self.thread[-1]['user']
+                if 'files' in image and image['files'] is None:
+                    del self.thread[-1]['files']
+                self.assertIn(shown, self.answers('--peek'))
+
+    def test_an_image_with_no_details_before_it_is_shown(self):
+        self.thread = [ticket(T1), {'ts': IMAGE_TS, 'user': BOT, 'text': '', 'files': [{'name': 'image-1.png'}]}]
+        self.history(ticket(T1, reply_count=1, reply_users=[BOT], latest_reply=IMAGE_TS))
+        self.assertIn('[1 file(s) attached]', self.answers())
 
     def test_a_thread_served_in_two_pages_is_read_to_its_end(self):
         pages = {None: {'ok': True, 'messages': self.thread[:2], 'response_metadata': {'next_cursor': 'page2'}},

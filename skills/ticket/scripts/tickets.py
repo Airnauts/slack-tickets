@@ -1384,6 +1384,19 @@ def own_details(reply, ticket):
     return same_author(reply, ticket) and (reply.get('text') or '').lstrip(' *\n').startswith('Details')
 
 
+def own_parts(thread, ticket):
+    """The ts of the replies that are part of a ticket, not answers: its author's Details, and the image the script put
+    right after the first of them, a message of the same author with one file and no text."""
+    details = [n for n, r in enumerate(thread) if own_details(r, ticket)]
+    kept = {thread[n].get('ts') for n in details}
+    if details and details[0] + 1 < len(thread):
+        image = thread[details[0] + 1]
+        files = image.get('files')
+        if same_author(image, ticket) and isinstance(files, list) and len(files) == 1 and not clean(image.get('text') or '').strip():
+            kept.add(image.get('ts'))
+    return kept
+
+
 def route_of(ticket, thread):
     """The work item a ticket is tracked in: the last line of its author's first Details reply when that line is exactly
     "*Tracked in:* <route>", bold or not, with a link read as its words; else None. Slack text: cleaned, and it must pass
@@ -1648,8 +1661,9 @@ def answers_data(flags, json_form=False):
         fresh, fetched, thread = [], False, []
         if ticket.get('reply_count') and (show_all or float(latest) > float(last_seen)):
             thread, fetched = replies(channel, tok, ticket['ts'])[1:], True
-            # The ticket's own Details reply, from its author, is part of the ticket, not an answer (bold or not).
-            fresh = [r for r in thread if float(r['ts']) > float(last_seen) and not own_details(r, ticket)]
+            # The ticket's own Details reply, from its author, and the image the script shared after it, are part of the ticket.
+            own_ts = own_parts(thread, ticket)
+            fresh = [r for r in thread if float(r['ts']) > float(last_seen) and r.get('ts') not in own_ts]
         offered = [] if closed or repliers(ticket) else hints(ticket, messages)
         new_hints = [m for m in offered if show_all or float(m['ts']) > float(hinted.get(ticket['ts'], '0'))]
         if not fresh and not new_hints and not show_all:
