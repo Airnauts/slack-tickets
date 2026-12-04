@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import os
+import sys
 import types
 import unittest
 import urllib.error
@@ -72,6 +73,26 @@ def fails_once(failure):
             raise failure
         return {'ok': True, 'files': [{'id': f['id']} for f in json.loads(files)]}
     return answer
+
+
+def in_turn(*failures):
+    """A share that raises the first failure the first time, the second the second time, and so on."""
+    pending = iter(failures)
+
+    def answer(files, **payload):
+        raise next(pending)
+    return answer
+
+
+class Flushing(io.StringIO):
+    """A stdout that notes what it held each time it was flushed, since a pipe orders it against stderr by its flushes."""
+
+    def __init__(self):
+        super().__init__()
+        self.flushed = []
+
+    def flush(self):
+        self.flushed.append(self.getvalue())
 
 
 class ReplyUploadTests(AttachTestCase):
@@ -233,7 +254,8 @@ class ReplyUploadTests(AttachTestCase):
                 self.assertEqual(len(self.upload.sent), 1)
 
     def test_an_upload_that_cannot_be_sent_names_the_host_and_stops_before_any_text(self):
-        for error in (urllib.error.URLError('no route'), TimeoutError(), ConnectionResetError(), OSError('closed'), ValueError('bad')):
+        for error in (urllib.error.URLError('no route'), TimeoutError(), ConnectionResetError(), OSError('closed'), ValueError('bad'),
+                      http.client.BadStatusLine('garbled'), http.client.IncompleteRead(b'')):
             with self.subTest(error=type(error).__name__):
                 path, code = self.prepared()
                 self.upload.error = error
@@ -550,6 +572,34 @@ class BatchUploadTests(AttachTestCase):
                 third = self.post(batch)
                 self.assertEqual(self.slack.calls, [])
                 self.assertEqual((third.code, third.out), (again.code, again.out))
+
+    def run_flushing(self, *argv):
+        """main() with a stdout that notes what it held each time it was flushed. Returns the exit message and that stdout."""
+        sys.argv = ['tickets.py', *argv]
+        out = Flushing()
+        with contextlib.redirect_stdout(out):
+            try:
+                self.tickets.main()
+            except SystemExit as stop:
+                return stop.code, out
+        return None, out
+
+    def test_what_a_batch_printed_is_flushed_before_the_not_attached_line_that_ends_a_run(self):
+        self.slack.refuse('files.completeUploadExternal', 'file_uploads_disabled')
+        batch = self.make()
+        message, out = self.run_flushing(batch, '--post', f'--code={self.code(batch)}')
+        self.assertEqual(message, not_attached(1))
+        self.assertIn('Posted 1 ticket.', out.getvalue())
+        self.assertEqual(out.flushed[-1], out.getvalue())
+
+    def test_what_a_batch_printed_is_flushed_before_the_not_attached_line_that_stops_it_halfway(self):
+        self.slack.respond('files.completeUploadExternal', in_turn(self.tickets.Refused('files.completeUploadExternal: x', 'file_uploads_disabled'),
+                                                                   SystemExit(UNREACHABLE)))
+        batch = self.make(('a', 'b'), ('a', 'b'))
+        message, out = self.run_flushing(batch, '--post', f'--code={self.code(batch)}')
+        self.assertEqual(message, stopped_line('b', UNREACHABLE))
+        self.assertIn(f'a: {link(1)}\n', out.getvalue())
+        self.assertEqual(out.flushed[-1], out.getvalue())
 
     def test_a_share_slack_answers_without_naming_the_file_stays_trying(self):
         for name, answer in (('none', {'ok': True}), ('other', {'ok': True, 'files': [{'id': 'F0000000009'}]}),

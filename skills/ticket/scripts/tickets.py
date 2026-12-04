@@ -843,7 +843,7 @@ def upload(tok, image):
     except urllib.error.HTTPError as error:  # a redirect lands here too, since none is followed
         status = error.code
         error.close()
-    except (OSError, ValueError) as error:  # a timeout is an OSError
+    except (OSError, ValueError, http.client.HTTPException) as error:  # a timeout is an OSError
         sys.exit(f'Not posted: the image could not be sent to {urllib.parse.urlsplit(address).hostname} ({type(error).__name__}). '
                  f"An agent's sandbox must allow that host. {NOTHING_POSTED}")
     if status != 200:
@@ -982,6 +982,7 @@ def post(path, flags):
             except Refused as stop:
                 state['file_share'], state['file_error'] = 'refused', stop.error if isinstance(stop.error, str) else ''
             except UNSURE as stop:
+                sys.stdout.flush()  # what was printed comes before this line in one pipe
                 sys.exit(f'Not attached: {t["id"]}: it is not known whether the image reached the thread ({reason(stop)}). '
                          'Run the batch again: it posts only what is missing, never this image again, and says where to look.')
             save(result_path, done)
@@ -995,6 +996,7 @@ def post(path, flags):
             print(not_attached(t['id'], state))
     print(f'Posted {count(len(tickets), "ticket")}. Results: {result_path}')
     if missing:
+        sys.stdout.flush()
         sys.exit(f'Not attached: {count(missing, "image")}. The texts are posted; each line above says why and where to drag the file by hand.')
 
 
