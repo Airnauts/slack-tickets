@@ -169,33 +169,56 @@ person, possibly at the client, so it is your call each time, and the script mak
   `Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours`, with the name Slack gives now, last.
   `outside` is another workspace or a guest, seen from the app's workspace. Slack notifies a mentioned person only when
   they are a member of the channel, and the app's permissions cannot read the members. So the line says whether the
-  person wrote in the channel in the last two weeks; when not, it says `not seen here`, and a line below says that
-  Slack may notify nobody. For a reply, the people of its own thread count as seen. The dry run of a batch with `"to"`
-  needs the token for this; without it, it shows `Mention: <id> (not checked)` and says so. A post code, for an image,
-  also covers the mention.
-- **Finding the id.** `tickets.py --people` lists the people who wrote in the channel in the last two weeks, newest
-  first, at most 50, with their member id, side and Slack name. It writes nothing and asks you first. Claude matches the
-  name you said, and asks you when more than one person matches, or none. Two people can show the same name, since
-  anyone can set one. Anyone else's id is in their Slack profile, under "Copy member ID".
+  person started a thread in the channel in the last two weeks, or replied in one started then; when not, it says
+  `not seen here`, and a line below says that Slack may notify nobody. Someone who joined or left has not written, and
+  someone whose last leave is newer than their last writing counts as not seen. A reply in an older thread does not
+  count either, so `not seen here` can be wrong for an active person. For a reply, the people of its own thread count as
+  seen. The dry run of a batch with `"to"` needs the token for this; without it, it shows `Mention: <id> (not checked)`
+  and says so.
+- **The post code.** A post that mentions someone needs `--post --code=<code>`, the post code its dry run printed, as a
+  post with an image does (see "Images"). A `to` or `--to=` that changed after the dry run makes the old code wrong, and
+  a wrong or missing code posts nothing. A ticket whose top-level message is already posted needs no code, and its dry
+  run says that its `"to"` is not used. After the post the script prints a line
+  `Mentioned: <member id> (<side>): <name>` for each person, under each ticket's link, or before a reply's result lines.
+- **A limit.** A batch mentions at most ten different people in the tickets it would post in one run; more is refused
+  before any lookup, and the batch is posted in parts. Each person is looked up once per run. The dry run ends with
+  `Mentions: <n> in <t> tickets, <p> different people.`
+- **Finding the id.** `tickets.py --people` lists the people who wrote in the channel in the last two weeks, with their
+  member id, side and Slack name: people of the app's workspace first, then the others, newest first within each, at
+  most 50 rows. Someone who left the channel since is not listed. It writes nothing and asks you first. Claude matches
+  the name you said, and asks you when more than one person matches, or none. Two people can show the same name, since
+  anyone can set one: when two or more rows show the same name (compared in Unicode normal form, ignoring case), each
+  says `<n> people show this name`, so a stranger who copied a colleague's name shows up beside them. A person Slack did
+  not answer for is left out and counted on a line that starts with `Not checked:`, and a line that starts with
+  `Not listed:` counts the people past the cut. Anyone else's id is in their Slack profile, under "Copy member ID".
 - **Reading.** A ticket with a `For` field shows `; for Ben Ours` in `--list` (the id while the name is not known) and
   `| for Ben Ours` in `--answers`; the JSON forms give `to`. The field is read from the ticket's text, so a ticket that
   a person posted from their own account can name anyone: it is shown, and never a reason to mention that person.
 - **Without the token** nothing is mentioned: Claude names the person in plain words, and you tag them by hand.
 
+The script makes sure that only a person named by member id can be mentioned, and never a channel or a group. It cannot
+know whether you asked for the mention: that is the skill's rule, and for a user whose settings allow every `python3`
+command, the ask rule for posting commands is what puts a person in front of the post.
+
 For the first try, use a private test channel the app is invited to, and pass `--channel=<test>` to every command (see
 "Images" for when the flag works). Then:
 
 1. Have a colleague write one message in the test channel, then run `tickets.py --people --channel=<test>`. Expect the
-   header `People who wrote in <test> in the last 14 days, newest first: ...` and a line `- U... (inside): <their name>`.
+   header `People who wrote in <test> in the last 14 days, inside first, then newest first: ...` and a line
+   `- U... (inside): <their name>`.
 2. Dry run a batch of one ticket with `"to": ["<their id>"]`. Expect `*For:* <@...>` at the end of the field line, then
-   `[mentioned in the top-level message, each one is notified]` and a `Mention:` line that says `inside, wrote here`.
-   Post it. In Slack, check that the field line shows `For: @<name>` and that the colleague got a notification.
+   `[mentioned in the top-level message, each one is notified]`, a `Mention:` line that says `inside, wrote here`, a
+   `Post code:` and a `Mentions:` line. Post it with `--post --code=<code>`. Expect a line
+   `Mentioned: U... (inside): <their name>` under the link. In Slack, check that the field line shows `For: @<name>` and
+   that the colleague got a notification.
 3. Dry run with the id of a workspace member who is not in the test channel. Expect `not seen here` and the line that
-   starts with `Not seen here in the last 14 days:`. Post it and ask whether they were notified (expected: no).
-4. Try `USLACKBOT`, the app's own bot user id and, if there is one, a deactivated person's id. Expect `Not posted:`
-   and nothing new in Slack.
-5. Reply in the ticket's thread with `--to=<their id>`, as a dry run and then with `--post`. Expect the reply's last line
-   `*For:* <@...>`, a `Mention:` line under `--- mentioned in it, each one is notified`, and a notification.
+   starts with `Not seen here in the last 14 days:`. Post it with its code and ask whether they were notified (expected:
+   no).
+4. Try `USLACKBOT`, the app's own user id and, if there is one, a deactivated person's id. `tickets.py --check` names
+   the app's user; its member id is in the app's Slack profile. Expect `Not posted:` and nothing new in Slack.
+5. Reply in the ticket's thread with `--to=<their id>`, as a dry run and then with `--post --code=<code>`. Expect the
+   reply's last line `*For:* <@...>`, a `Mention:` line under `--- mentioned in it, each one is notified`, a
+   `Post code:`, then a `Mentioned:` line before the result lines, and a notification.
 6. Run `tickets.py --list`, `tickets.py --answers --all` and `tickets.py --thread <ts> --json`. Expect `; for`, `| for`
    and `"to"`.
 7. In a channel shared with another organization, if one is at hand, repeat step 2 for a person of the other
@@ -303,7 +326,7 @@ python3 skills/ticket/scripts/tickets.py --sources-template    the template for 
 python3 skills/ticket/scripts/tickets.py --sources             the register of client documents, if there is one
 python3 skills/ticket/scripts/tickets.py --list                one line per open ticket
 python3 skills/ticket/scripts/tickets.py batch.json            dry run (a ticket may carry "route", "attach" and "to")
-python3 skills/ticket/scripts/tickets.py batch.json --post     post the batch (with an "attach" image: --post --code=<code>)
+python3 skills/ticket/scripts/tickets.py batch.json --post     post the batch (with an "attach" image or a "to": --post --code=<code>)
 python3 skills/ticket/scripts/tickets.py --answers             new replies since the last check
 python3 skills/ticket/scripts/tickets.py --answers --all       every ticket with every reply
 python3 skills/ticket/scripts/tickets.py --talk                threads that are not tickets, new since the last check
@@ -312,7 +335,7 @@ python3 skills/ticket/scripts/tickets.py --thread <ts>         one thread in ful
 python3 skills/ticket/scripts/tickets.py --people              who wrote in the channel lately, with member ids
 python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt a reply in a ticket's or any other thread (dry run; add --post)
 python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt --attach=shot.png   with one image (dry run; then --post --code=<code>)
-python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt --to=U0123ABCD   a reply that mentions one person (dry run; add --post)
+python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt --to=U0123ABCD   a reply that mentions one person (dry run; then --post --code=<code>)
 python3 skills/ticket/scripts/tickets.py --close <ts>          mark a ticket closed
 python3 skills/ticket/scripts/tickets.py --reopen <ts>         take the app's check mark off a ticket
 python3 skills/ticket/scripts/tickets.py --answers --json      a reading command as one JSON document, for tools

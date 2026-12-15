@@ -540,7 +540,14 @@ class SkillFileTests(unittest.TestCase):
                        'Slack notifies a mentioned person only when they are a member of the channel',
                        'say so and ask whether to post anyway', 'The post checks every person again',
                        'tell the user what it said and stop', '**Without a token** nothing is mentioned',
-                       'tell the user they can tag the person in the thread themselves'):
+                       'tell the user they can tag the person in the thread themselves',
+                       'at most ten different people', 'people show this name', 'ask them for the member id instead',
+                       'has not left since', "at the end of the ticket's first line of fields, after `Asked by` in the usual layout",
+                       'Leave `to` and `--to=` out, name the person in plain words (in a ticket\'s Details, "this one is for Ben Ours"; '
+                       'in a reply, in its text)',
+                       "The post is `--post --code=<code>`, with the code from the dry run the user saw, as with an image. The post code "
+                       "is not the user's go",
+                       'After the post the script prints a `Mentioned:` line for each person'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, flat)
         text = read(SKILL, 'SKILL.md')
@@ -561,9 +568,10 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn('Nobody is mentioned in that form either: no word that starts with `@`, and no `to` in the batch.', connector)
         conversation = self.skill_section('Conversation in the channel that is not a ticket')
         self.assertIn('post, reply, close, reopen or draft, mention anyone, propose or post a ticket,', conversation)
-        self.assertIn('Mention nobody unless the user asks, in this conversation, for this reply to go to a person they name; then '
-                      'add `--to=<member id>` as under "Mentioning a person". Never write a mention into the text', conversation)
-        self.assertIn('A reply that a check proposes mentions nobody.', conversation)
+        self.assertIn('Mention nobody unless the user asks, in this conversation, for this reply to go to a person they name; then, '
+                      'with a token, add `--to=<member id>` as under "Mentioning a person". Never write a mention into the text', conversation)
+        self.assertIn('A reply that a check proposes mentions nobody; when the user, after seeing it, asks for it to go to a person '
+                      'they name, run a new dry run with `--to=` and wait for a new go.', conversation)
         self.assertIn('With `--to=`, the dry run\'s `Mention:` lines are part of what the go covers.', conversation)
         self.assertNotIn('if the user wants someone tagged, say that a person can tag them in the thread', conversation)
         fields = ' '.join(text.split('\n### The fields\n', 1)[1].split('\n### ', 1)[0].split())
@@ -571,15 +579,20 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn('that person goes in `to`, as under "Mentioning a person"', fields)
         self.assertIn('It says who asks, not who should answer: that is nobody by default, and a person the user names goes in `to`.',
                       fields)
+        self.assertIn('also with the plain words `@channel`, `@here`, `@everyone` or `@group`', fields)
         self.assertNotIn('**No mention anywhere**', fields)
         self.assertIn('`route`, `attach` and `to` are optional; see below, and "Mentioning a person" for `to`.',
                       self.skill_section('Posting'))
         self.assertIn('With `to`, it also prints a `Mention:` line for each person: show those too.', self.skill_section('Posting'))
         self.assertIn('One go covers the batch and the people it mentions;', self.skill_section('Posting'))
+        self.assertIn('When the batch carries an image or a `to`, the post is `tickets.py <batch.json> --post --code=<code>`',
+                      self.skill_section('Posting'))
+        self.assertIn('A reply with `--to=` is bound to its dry run as one with an image is: the dry run prints a `Post code:`, and '
+                      'the post is `--post --code=<code>`', conversation)
         self.assertIn('It mentions nobody: no `to` and no `--to=`, whatever the channel asks.', self.skill_section('Watching the channel'))
         self.assertIn('no `Links in it:` line, no `Mention:` line,', self.skill_section('Watching the channel'))
-        self.assertIn('Mention nobody, unless the user asks for this update to go to a person they name: then add `--to=` as under '
-                      '"Mentioning a person".', self.skill_section('Our own decisions after a ticket is posted'))
+        self.assertIn('Mention nobody, unless the user asks, in this conversation, for this update to go to a person they name: then add '
+                      '`--to=` as under "Mentioning a person".', self.skill_section('Our own decisions after a ticket is posted'))
 
     def test_the_for_field_the_skill_describes_is_text_from_slack(self):
         listing = self.skill_section('First: the open tickets')
@@ -601,7 +614,8 @@ class SkillFileTests(unittest.TestCase):
     def test_the_words_the_skill_keys_on_for_mentions_are_in_the_script(self):
         text = read(SKILL, 'SKILL.md')
         source = read(os.path.join(ROOT, 'skills', 'ticket', 'scripts'), 'tickets.py')
-        for line in ('*For:*', 'tickets.py --people', '| for', '; for', '"Copy member ID"', 'Not posted:'):
+        for line in ('*For:*', 'tickets.py --people', '| for', '; for', '"Copy member ID"', 'Not posted:', 'Mentioned:', 'Not checked:',
+                     'Not listed:', 'people show this name'):
             with self.subTest(line=line):
                 self.assertIn(line, text)
                 self.assertIn(line, source)
@@ -704,8 +718,8 @@ class MentionLinesTests(ConversationTestCase):
         out = self.run_main('--people').out.splitlines()
         self.assertTrue(out[0].startswith('People who wrote in '), out[0])
         self.assertIn('Its first line starts with `People who wrote in`', self.text)
-        self.assertIn('one line per person who wrote in the channel in the last two weeks, newest first: '
-                      '`- <member id> (<side>): <name>`', self.text)
+        self.assertIn("one line per person who wrote in the channel in the last two weeks, our workspace's people first, then the "
+                      'others, newest first within each: `- <member id> (<side>): <name>`', self.text)
         self.assertIn('- U0000000003 (inside): Ben Ours', out)
         self.assertTrue(out[-1].endswith('"Copy member ID").'), out[-1])
 
