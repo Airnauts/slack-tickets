@@ -15,6 +15,7 @@
   tickets.py --reply <ts> note.txt --post  posts it (a reply outside a ticket's thread starts with "*Reply* (<name>): ")
   tickets.py --reply <ts> note.txt --attach=<image>        dry run of a reply that also puts one PNG or JPEG in the thread
   tickets.py --reply <ts> note.txt --attach=<image> --post --code=<code>   posts it, when the code is the dry run's
+  tickets.py --reply <ts> note.txt --to=<id>[,<id>...]   a reply that mentions 1 to 3 people; it ends with "*For:* <@id>"
   tickets.py --close <ts>          marks a ticket closed with a check mark (the top-level message's timestamp)
   tickets.py --reopen <ts>         takes this app's check mark off a ticket, so it is open again
   tickets.py --check               says which channel and whose token (never prints the token), and whether images can be attached
@@ -25,7 +26,7 @@
   tickets.py ... --json            with --list, --answers, --talk or --thread: one JSON document, the form for tools
   tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
   tickets.py ...                   at most one of --reply, --close and --reopen in a call
-  tickets.py ...                   --attach= only with --reply, --code= only with --post, each once
+  tickets.py ...                   --attach= and --to= only with --reply, --code= only with --post, each once
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
   SLACK_TICKETS_CHANNEL   the channel's id, for example C0123456789
@@ -122,6 +123,8 @@ SLACKBOT = 'USLACKBOT'  # a member id by its shape, and no person
 NOT_SEEN = (f'Not seen here in the last {WINDOW_DAYS} days: Slack notifies a mentioned person only when they are a member of '
             "this channel, and the app cannot read the channel's members.")
 NOT_CHECKED = 'Not checked without a token: who these member ids are. With a token the dry run and the post check each one.'
+TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
+              'never Slackbot, a channel or a group.')
 IMAGE_LIMIT = 10_000_000
 PATH_REFUSAL = 'its path is empty or holds a control character'
 DOT_REFUSAL = 'it is in a folder, or has a name, that starts with a dot'
@@ -1524,6 +1527,10 @@ def reply(ts, path, flags):
     bare = text.translate(EMOJI_GLUE)
     if not text or len(text) > 3500 or any('<@' in t or '<!' in t or BROADCAST(t) for t in (text, bare)):
         sys.exit('Not posted: a reply needs some text, mentions nobody and fits one message.')
+    given_to = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--to=')), None)
+    to = None if given_to is None else member_ids(given_to.split(','))
+    if given_to is not None and not to:
+        sys.exit(TO_REFUSAL)
     if not TIMESTAMP(ts):
         sys.exit("Not posted: the first argument is the thread's timestamp, as printed by --answers or --talk (like 1700000000.000100).")
     given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--attach=')), None)
@@ -1533,7 +1540,8 @@ def reply(ts, path, flags):
         if isinstance(image, str):
             sys.exit(f'Not posted: {one_line(given) or "(no file named)"}: {image}.')
     channel, name = channel_id(), state_name()
-    code = post_code(['reply', channel, ts, text, image['name'], image['sha256']]) if image else None
+    posted = f'{text}\n{for_field(to)}' if to else text
+    code = post_code(['reply', channel, ts, posted, image['name'], image['sha256']]) if image else None
     check_code(flags, code, 'reply')
     try:
         tok = token()
@@ -1541,7 +1549,7 @@ def reply(ts, path, flags):
         if '--post' in flags:
             raise
         tok = None  # the dry run still shows the text without a token
-    top = None
+    top, own = None, {}
     if tok:
         top, why = top_level_at(ts, tok, channel)
         if not top:
@@ -1549,29 +1557,34 @@ def reply(ts, path, flags):
         if not is_ticket(top) and not LABEL(bare):
             sys.exit('Not posted: a reply outside a ticket\'s thread goes out under the app\'s name, so it starts with a bold '
                      'label and the name it speaks for, like "*Reply* (Jo Tester): ".')
+        own = us(tok)
     dry = '--post' not in flags
     target = ''
     if top:
-        people = People(tok, recall(name)['names'], us(tok))
+        people = People(tok, recall(name)['names'], own)
         try:  # the lookups for the name come before the post, and the lines are printed only once it succeeded
             target = (f'It starts with: {when(ts)} | {"a ticket" if is_ticket(top) else "not a ticket"} | '
                       f'thread {thread_size(top, 0)} | {people.who(top)}\n  '
                       + cut(one_line(people.plain(top.get('text'), look_up=False)), HINT_LENGTH))
         except SystemExit as stop:
             sys.exit(stop.code if dry else f'Not posted: {stop.code}')
+    notified = mentioned(tok, to, own) if to and tok else None
     if dry:
         print(f'--- reply in the thread of {ts}')
         print(target or 'Not read without a token: the message the thread starts with. Whether it is a ticket was not checked.')
-        print(f'--- the reply\n{text}')
+        print(f'--- the reply\n{posted}')
         links = list(dict.fromkeys(found.group(1) or found.group(2) for found in LINK(text)))
         if links:
             print('Links in it: ' + ' '.join(links))
+        if to:
+            seen = (set(channel_people(channel, tok, own)) | set(writers(top))) if tok else set()
+            print('--- mentioned in it, each one is notified\n' + '\n'.join(mention_lines(to, notified, seen)))
         if image:
             print('--- the image, in the thread after the reply\n' + '\n'.join(image_lines(image, given)) + f'\nPost code: {code}')
         print(f'\nDry run for {channel}, nothing posted. Add --post{" --code=" + code if code else ""} to post.')
         return
     file_id = upload(tok, image) if image else None  # before the text: a refused upload stops the run with nothing posted
-    sent = call('chat.postMessage', tok, channel=channel, thread_ts=ts, text=text, unfurl_links=False, unfurl_media=False)
+    sent = call('chat.postMessage', tok, channel=channel, thread_ts=ts, text=posted, unfurl_links=False, unfurl_media=False)
     print(f'{target}\nReplied in the thread of {ts} ({sent["ts"]}).')
     if image:
         sys.stdout.flush()
@@ -2318,7 +2331,8 @@ def main():
     attaching = [flag for flag in flags if flag.startswith('--attach=')]
     coded = [flag for flag in flags if flag.startswith('--code=')]
     mentioning = [flag for flag in flags if flag.startswith('--to=')]
-    if (mentioning or (attaching and (command != '--reply' or len(attaching) > 1))
+    if ((mentioning and (command != '--reply' or len(mentioning) > 1))
+            or (attaching and (command != '--reply' or len(attaching) > 1))
             or (coded and ('--post' not in flags or command not in (None, '--reply') or len(coded) > 1
                            or not CODE(coded[0].split('=', 1)[1])))):
         sys.exit(__doc__)

@@ -2,16 +2,21 @@
 confirms who that is. Fake Slack only; the clock is fixed, so the two-week window holds every message of the channel."""
 import itertools
 import os
+import re
 import unittest
 
 from helpers import CHANNEL, PLEASE
-from test_conversation import ASK, EVE, HIDDEN, KIM, OURS, THEIRS, ConversationTestCase, at
-from test_list_answers import ANN, BEN, BOT, OLD_TOP, T1, lines_of, said, top
+from test_attach import ImageBytes
+from test_conversation import ASK, EVE, HIDDEN, KIM, OLD, OURS, THEIRS, ConversationTestCase, at
+from test_list_answers import ANN, BEN, BOT, LABEL_REFUSAL, OLD_TOP, T1, lines_of, said, ticket, top
 
 FOR_TOP = top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>')
 BLOCK = '  [mentioned in the top-level message, each one is notified]'
 STRANGER = ('this person is not in any channel this app shares with them, so Slack would notify nobody. '
             'Add them to the channel first, or tag them by hand')
+TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
+              'never Slackbot, a channel or a group.')
+NOTE = '*Reply* (Jo Tester): XLSX only.'
 TO_MESSAGE = 'ship: "to" lists 1 to 3 different member ids of people, like ["U0123ABCD"]; never Slackbot, a channel or a group'
 
 
@@ -290,6 +295,110 @@ class PostTests(MentionTestCase):
         self.assertEqual(self.made('chat.postMessage')[0]['text'], top())
 
 
+class ReplyMentionTests(MentionTestCase):
+    def reply(self, *flags, text=NOTE, ts=ASK):
+        return self.run_main('--reply', ts, self.write('note.txt', text), *flags)
+
+    def test_a_to_that_is_not_one_to_three_different_member_ids_is_refused(self):
+        bad = ['--to=', '--to=u0000000003', '--to=U0000000003,', '--to=U0000000003, U0000000002',
+               '--to=U0000000003,U0000000002,U0000000004,U0000000005', '--to=U0000000003,U0000000003', '--to=<@U0000000003>',
+               '--to=USLACKBOT', '--to=C0000000000', '--to=<!channel>', '--to=S0123ABCD']
+        for flag in bad:
+            for flags in ((), ('--post',)):
+                with self.subTest(flag=flag, flags=flags):
+                    result = self.reply(flag, *flags)
+                    self.assertEqual((result.code, result.out), (TO_REFUSAL, ''))
+                    self.assertEqual(self.slack.calls, [])
+
+    def test_a_dry_run_shows_the_for_line_and_who_is_notified(self):
+        result = self.reply('--to=U0000000003')
+        self.assertIsNone(result.code)
+        lines = lines_of(result.out)
+        self.assertEqual(lines[2], '  Which export formats?')
+        self.assertEqual(lines[3:], ['--- the reply', NOTE, '*For:* <@U0000000003>', '--- mentioned in it, each one is notified',
+                                     'Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours', '',
+                                     f'Dry run for {CHANNEL}, nothing posted. Add --post to post.'])
+        self.assertEqual(self.methods(), ['conversations.replies', 'auth.test', 'users.info', 'users.info', 'conversations.history'])
+        self.assert_nothing_went_out()
+
+    def test_two_people_and_one_not_seen(self):
+        lines = lines_of(self.reply(f'--to={KIM},{BEN}').out)
+        self.assertEqual(lines[5], '*For:* <@U0000000004>, <@U0000000003>')
+        self.assertEqual(lines[7:10], ['Mention: U0000000004 (outside, not seen here in the last 14 days): Kim Guest',
+                                      'Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours', self.tickets.NOT_SEEN])
+
+    def test_the_thread_counts_as_seen(self):
+        self.reset()
+        self.add(said(OLD, ANN, 'Which export formats?'), said(at(1), BEN, 'XLSX.'))
+        lines = lines_of(self.reply('--to=U0000000003', ts=OLD).out)
+        self.assertIn('Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours', lines)
+        lines = lines_of(self.reply('--to=U0000000004', ts=OLD).out)
+        self.assertIn('Mention: U0000000004 (outside, not seen here in the last 14 days): Kim Guest', lines)
+
+    def test_a_mention_in_the_text_is_still_refused_with_to(self):
+        for text in ('<@U0000000003> ' + NOTE, NOTE + ' <!here>', NOTE + ' @channel'):
+            with self.subTest(text=text):
+                result = self.reply('--to=U0000000003', text=text)
+                self.assertTrue(result.code.startswith('Not posted: a reply needs some text'), result.code)
+                self.assertEqual(self.slack.calls, [])
+
+    def test_the_post_sends_the_for_line_last(self):
+        result = self.reply('--to=U0000000003', '--post')
+        self.assertIsNone(result.code)
+        self.assertEqual(self.made('chat.postMessage')[0]['text'], NOTE + '\n*For:* <@U0000000003>')
+        self.assertEqual(self.methods(), ['conversations.replies', 'auth.test', 'users.info', 'users.info', 'chat.postMessage'])
+
+    def test_a_reply_to_a_ticket_needs_no_label_and_gets_the_for_line(self):
+        self.add(ticket(T1))
+        self.assertIsNone(self.reply('--to=U0000000003', '--post', text='We went ahead.', ts=T1).code)
+        self.assertEqual(self.made('chat.postMessage')[0]['text'], 'We went ahead.\n*For:* <@U0000000003>')
+
+    def test_a_reply_without_to_is_as_before(self):
+        self.assertIsNone(self.reply('--post').code)
+        self.assertEqual(self.methods(), ['conversations.replies', 'auth.test', 'users.info', 'chat.postMessage'])
+        self.assertEqual(self.made('chat.postMessage')[0]['text'], NOTE)
+
+    def test_a_person_who_fails_the_check_posts_nothing(self):
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {
+            'real_name': 'Zed', 'team_id': OURS, 'deleted': user == BEN}})
+        for flags in ((), ('--post',)):
+            with self.subTest(flags=flags):
+                result = self.reply('--to=U0000000003', *flags)
+                self.assertEqual((result.code, result.out), (f'Not posted: {BEN}: this person is deactivated.', ''))
+                self.assert_nothing_went_out()
+
+    def test_a_person_who_fails_the_check_uploads_and_posts_nothing_with_an_image_either(self):
+        path = os.path.join(self.tmp, 'shot.png')
+        with open(path, 'wb') as out:
+            out.write(ImageBytes.png()[0])
+        shown = self.reply('--to=U0000000003', f'--attach={path}').out
+        code = re.search(r'^Post code: ([0-9a-f]{16})$', shown, re.M).group(1)
+        self.slack.calls.clear()
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {
+            'real_name': 'Zed', 'team_id': OURS, 'deleted': user == BEN}})
+        result = self.reply('--to=U0000000003', f'--attach={path}', '--post', f'--code={code}')
+        self.assertEqual((result.code, result.out), (f'Not posted: {BEN}: this person is deactivated.', ''))
+        self.assert_nothing_went_out()
+        self.assertEqual(self.upload.sent, [])
+
+    def test_the_label_rule_holds_with_to(self):
+        for flags in ((), ('--post',)):
+            with self.subTest(flags=flags):
+                self.slack.calls.clear()
+                result = self.reply('--to=U0000000003', *flags, text='Fine text')
+                self.assertEqual(result.code, LABEL_REFUSAL)
+                self.assertEqual(self.methods(), ['conversations.replies'])
+
+    def test_without_a_token_the_dry_run_shows_the_ids_unchecked_and_the_post_stops(self):
+        self.patch(self.tickets, 'token', side_effect=SystemExit('No Slack token: set it'))
+        result = self.reply('--to=U0000000003')
+        self.assertIsNone(result.code)
+        self.assertIn('*For:* <@U0000000003>\n--- mentioned in it, each one is notified\nMention: U0000000003 (not checked)\n'
+                      + self.tickets.NOT_CHECKED + '\n', result.out)
+        self.assertEqual(self.reply('--to=U0000000003', '--post').code, 'No Slack token: set it')
+        self.assertEqual(self.slack.calls, [])
+
+
 class MainTests(MentionTestCase):
     def test_main_refuses_to_with_a_batch(self):
         path = self.batch(entry())
@@ -299,11 +408,18 @@ class MainTests(MentionTestCase):
                 self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
                 self.assertEqual(self.slack.calls, [])
 
-    def test_to_with_a_reply_prints_the_usage_until_replies_take_it(self):
-        note = self.write('note.txt', '*Reply* (Jo Tester): XLSX only.')
-        result = self.run_main('--reply', ASK, note, '--to=U0000000003')
-        self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
-        self.assertEqual(self.slack.calls, [])
+    def test_main_refuses_to_where_it_makes_no_sense(self):
+        note, to = self.write('note.txt', NOTE), '--to=U0000000003'
+        path = self.batch(entry())
+        for argv in (('--list', to), ('--answers', to), ('--answers', '--all', to), ('--talk', to), ('--thread', T1, to),
+                     ('--close', T1, to), ('--reopen', T1, to), ('--check', to), ('--setup', to), ('--sources', to),
+                     ('--sources-template', to), (path, to), (path, '--post', to), ('--list', '--json', to),
+                     ('--answers', '--state=watcher', to), ('--reply', T1, note, '--close', T1, to),
+                     ('--reply', T1, note, to, '--to=U0000000002'), ('--reply', T1, note, to, '--json')):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
+                self.assertEqual(self.slack.calls, [])
 
 
 if __name__ == '__main__':

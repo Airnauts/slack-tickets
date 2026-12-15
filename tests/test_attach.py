@@ -889,6 +889,16 @@ class PostCodeTests(AttachTestCase):
         self.assertEqual((self.slack.calls, self.upload.sent), ([], []))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'batch.result.json')))
 
+    def test_the_reply_code_covers_the_mention(self):
+        self.slack.respond('conversations.history', {'ok': True, 'messages': []})
+        plain, path = self.dry()
+        mentioning = ('--reply', T1, self.note, f'--attach={path}', f'--to={BEN}')
+        self.assertNotEqual(self.code_of(self.run_main(*mentioning).out), plain)
+        self.slack.calls.clear()
+        result = self.run_main(*mentioning, '--post', f'--code={plain}')
+        self.assertEqual(result.code, WRONG_CODE)
+        self.assertEqual((self.slack.calls, self.upload.sent), ([], []))
+
     def test_the_code_follows_what_the_result_file_records(self):
         path = self.save('shot.png', ImageBytes.png()[0])
         batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
