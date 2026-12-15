@@ -19,6 +19,8 @@
   {"query": "Ben asked in our tickets channel which currencies the invoice export supports, reply to him there", "should_trigger": true},
   {"query": "keep an eye on the client's tickets channel this afternoon and tell me if anyone there is waiting on an answer from us", "should_trigger": true},
   {"query": "check the tickets channel: anything new from the client since this morning?", "should_trigger": true},
+  {"query": "post a slack question to Ben from the client's team about the export formats: do they need XLSX or is CSV enough? make sure he gets pinged", "should_trigger": true},
+  {"query": "ask Ann on the client side, in our tickets channel, who signs off on the cookie banner text, and tag her so she sees it", "should_trigger": true},
   {"query": "create a Jira issue for the flaky checkout test in the ZEBRA project, type bug, assign it to me and put the failing assertion in the description: \"expected total 49.00, got 48.99\"", "should_trigger": false},
   {"query": "post in #zz-dev-frontend that the staging deploy is done and the new build is 4.12.0", "should_trigger": false},
   {"query": "ask the frontend team in #zz-dev-frontend if someone can review my pull request today, it is blocking the release", "should_trigger": false},
@@ -38,5 +40,7 @@
   {"query": "answer Ann's email about the export format", "should_trigger": false},
   {"query": "reply to Ben in the team's general Slack channel that the build is fixed", "should_trigger": false},
   {"query": "keep an eye on the CI run for my pull request and tell me when it goes green", "should_trigger": false},
-  {"query": "check #zz-random every hour and tell me if anyone mentions the office party", "should_trigger": false}
+  {"query": "check #zz-random every hour and tell me if anyone mentions the office party", "should_trigger": false},
+  {"query": "send Ben a direct message on Slack that the build is fixed", "should_trigger": false},
+  {"query": "tag Ann in #zz-dev-frontend and ask her to review my pull request today", "should_trigger": false}
 ]

@@ -4,8 +4,9 @@ An agent skill for asking a client questions through a Slack channel. It ships a
 `skills/ticket` follows the open [Agent Skills](https://agentskills.io) format, so other agents that read it can use
 it too.
 
-- One message per question: the question, an urgency, who asked, our own decision, a short context. Nobody is tagged;
-  a reviewer tags the right person in the thread.
+- One message per question: the question, an urgency, who asked, our own decision, a short context. By default nobody is
+  tagged, and a reviewer tags the right person in the thread. When you ask for a question to go to a person you name,
+  the script mentions them, after a check you see in the dry run.
 - The details go in the first reply of the thread.
 - Claude drafts a batch, shows it, and posts it on one go. A script checks the channel for replies and prints only what
   is new.
@@ -146,6 +147,62 @@ that has none. `--answers --json` and `--thread <ts> --json` give it as `route`,
 watches the channel can bring an answer back to its issue, also when the session that asked has ended or the ticket came
 from another machine.
 
+## Mentioning a person
+
+By default a ticket mentions nobody. When you ask Claude to post a question to a person you name ("post a Slack question
+to Ben about the export formats"), the script mentions that person, and Slack notifies them. A mention reaches a real
+person, possibly at the client, so it is your call each time, and the script makes it one way only:
+
+- **Only through a field.** A batch ticket takes `"to": ["U0123ABCD"]`, a list of one to three different Slack member
+  ids, and `--reply` takes `--to=U0123ABCD` (several separated by commas, and `--to=` only with `--reply`). The script
+  adds `*For:* <@U0123ABCD>` at the end of the ticket's field line, after `Asked by`, or as the reply's last line. The
+  texts still never hold a mention or a broadcast, so no channel-wide mention and no user group can be posted. An id is
+  `U` or `W` followed by 2 to 20 capital letters or digits, the script's own rule; Slackbot is refused. A top-level
+  message that already holds a `For` field is refused only when the ticket has `to`; without `to`, a plain `For: Ben`
+  line posts as it always did.
+- **What is checked.** Before a dry run shows them, and again before the post, the script asks Slack (`users.info`)
+  about each id. It refuses, with nothing posted and a line that starts with `Not posted:`, an id Slack cannot find, a
+  deactivated person, an app, this app itself, a person in another workspace who shares no channel with the app, and an
+  id whose lookup failed. One failing person stops the whole batch, before anything is uploaded or posted. The dry run
+  of a ticket that is already posted does not check anyone again.
+- **What the dry run shows.** One line per person, for example
+  `Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours`, with the name Slack gives now, last.
+  `outside` is another workspace or a guest, seen from the app's workspace. Slack notifies a mentioned person only when
+  they are a member of the channel, and the app's permissions cannot read the members. So the line says whether the
+  person wrote in the channel in the last two weeks; when not, it says `not seen here`, and a line below says that
+  Slack may notify nobody. For a reply, the people of its own thread count as seen. The dry run of a batch with `"to"`
+  needs the token for this; without it, it shows `Mention: <id> (not checked)` and says so. A post code, for an image,
+  also covers the mention.
+- **Finding the id.** `tickets.py --people` lists the people who wrote in the channel in the last two weeks, newest
+  first, at most 50, with their member id, side and Slack name. It writes nothing and asks you first. Claude matches the
+  name you said, and asks you when more than one person matches, or none. Two people can show the same name, since
+  anyone can set one. Anyone else's id is in their Slack profile, under "Copy member ID".
+- **Reading.** A ticket with a `For` field shows `; for Ben Ours` in `--list` (the id while the name is not known) and
+  `| for Ben Ours` in `--answers`; the JSON forms give `to`. The field is read from the ticket's text, so a ticket that
+  a person posted from their own account can name anyone: it is shown, and never a reason to mention that person.
+- **Without the token** nothing is mentioned: Claude names the person in plain words, and you tag them by hand.
+
+For the first try, use a private test channel the app is invited to, and pass `--channel=<test>` to every command (see
+"Images" for when the flag works). Then:
+
+1. Have a colleague write one message in the test channel, then run `tickets.py --people --channel=<test>`. Expect the
+   header `People who wrote in <test> in the last 14 days, newest first: ...` and a line `- U... (inside): <their name>`.
+2. Dry run a batch of one ticket with `"to": ["<their id>"]`. Expect `*For:* <@...>` at the end of the field line, then
+   `[mentioned in the top-level message, each one is notified]` and a `Mention:` line that says `inside, wrote here`.
+   Post it. In Slack, check that the field line shows `For: @<name>` and that the colleague got a notification.
+3. Dry run with the id of a workspace member who is not in the test channel. Expect `not seen here` and the line that
+   starts with `Not seen here in the last 14 days:`. Post it and ask whether they were notified (expected: no).
+4. Try `USLACKBOT`, the app's own bot user id and, if there is one, a deactivated person's id. Expect `Not posted:`
+   and nothing new in Slack.
+5. Reply in the ticket's thread with `--to=<their id>`, as a dry run and then with `--post`. Expect the reply's last line
+   `*For:* <@...>`, a `Mention:` line under `--- mentioned in it, each one is notified`, and a notification.
+6. Run `tickets.py --list`, `tickets.py --answers --all` and `tickets.py --thread <ts> --json`. Expect `; for`, `| for`
+   and `"to"`.
+7. In a channel shared with another organization, if one is at hand, repeat step 2 for a person of the other
+   organization who wrote there: note the side the dry run shows and whether they were notified.
+
+This was built from Slack's documentation and its tests use a stand-in for Slack. Try it first in a private channel.
+
 ## Images
 
 Claude can attach one PNG or JPEG image to a ticket or a reply, such as a screenshot, when you named the file or asked
@@ -245,15 +302,17 @@ python3 skills/ticket/scripts/tickets.py --setup               the setup steps a
 python3 skills/ticket/scripts/tickets.py --sources-template    the template for the register of client documents
 python3 skills/ticket/scripts/tickets.py --sources             the register of client documents, if there is one
 python3 skills/ticket/scripts/tickets.py --list                one line per open ticket
-python3 skills/ticket/scripts/tickets.py batch.json            dry run (a ticket may carry "route" and "attach")
+python3 skills/ticket/scripts/tickets.py batch.json            dry run (a ticket may carry "route", "attach" and "to")
 python3 skills/ticket/scripts/tickets.py batch.json --post     post the batch (with an "attach" image: --post --code=<code>)
 python3 skills/ticket/scripts/tickets.py --answers             new replies since the last check
 python3 skills/ticket/scripts/tickets.py --answers --all       every ticket with every reply
 python3 skills/ticket/scripts/tickets.py --talk                threads that are not tickets, new since the last check
 python3 skills/ticket/scripts/tickets.py --talk --all          every such thread of the last two weeks (the newest ten)
 python3 skills/ticket/scripts/tickets.py --thread <ts>         one thread in full
+python3 skills/ticket/scripts/tickets.py --people              who wrote in the channel lately, with member ids
 python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt a reply in a ticket's or any other thread (dry run; add --post)
 python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt --attach=shot.png   with one image (dry run; then --post --code=<code>)
+python3 skills/ticket/scripts/tickets.py --reply <ts> note.txt --to=U0123ABCD   a reply that mentions one person (dry run; add --post)
 python3 skills/ticket/scripts/tickets.py --close <ts>          mark a ticket closed
 python3 skills/ticket/scripts/tickets.py --reopen <ts>         take the app's check mark off a ticket
 python3 skills/ticket/scripts/tickets.py --answers --json      a reading command as one JSON document, for tools
@@ -262,8 +321,8 @@ python3 skills/ticket/scripts/tickets.py --list --channel=C0123456789   a channe
 
 In Claude Code the skill lets only the commands that post nothing to Slack run without asking: `--list`,
 `--answers`, `--talk`, `--check`, `--setup`, `--sources-template` and `--sources`. A dry run, a post, a reply, a close,
-a reopen, `--thread <ts>`, every `--json` form, and anything with `--channel=<id>`, `--state=<name>`, `--attach=<path>`
-or `--code=<code>` ask you first.
+a reopen, `--thread <ts>`, `--people`, every `--json` form, and anything with `--to=<ids>`, `--channel=<id>`,
+`--state=<name>`, `--attach=<path>` or `--code=<code>` ask you first.
 When Claude Code asks, answer yes for that one command. "Don't ask again" saves a rule that covers every `tickets.py`
 command, a post included. Your own permission rules come before the skill's: a rule of yours that allows every
 `python3` command makes all of them run without asking.
@@ -287,7 +346,7 @@ a change that would break a tool gets a new version. Every text from Slack is cl
 has its `permalink`. A message lists at most 5 file names, each cut to 60 characters, and `files_not_listed` counts the
 rest. `--list` asks Slack for nothing extra, so there `this_app`, the poster's name and `permalink` are normally `null`:
 take them from `--answers --json`. The fields are in [`docs/json.md`](docs/json.md). Each ticket in `--answers --json`,
-and a ticket's `--thread <ts> --json`, has its `route`.
+and a ticket's `--thread <ts> --json`, has its `route`. Each ticket has `to`, the people its For field mentions.
 
 What `--answers` and `--talk` have shown is shared by every session of the project, so one session's check hides news
 from another. A tool that watches the channel keeps its own: set `SLACK_TICKETS_STATE=<name>` where the watching session
