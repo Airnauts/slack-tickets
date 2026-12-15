@@ -5,10 +5,11 @@ import os
 import re
 import unittest
 
-from helpers import CHANNEL, PLEASE
+from helpers import CHANNEL, OTHER_CHANNEL, PLEASE, run_cli
 from test_attach import ImageBytes
-from test_conversation import ASK, EVE, HIDDEN, KIM, OLD, OURS, THEIRS, ConversationTestCase, at
+from test_conversation import ASK, EVE, HIDDEN, KIM, OLD, OURS, PROFILES, THEIRS, ConversationTestCase, at, ours
 from test_list_answers import ANN, BEN, BOT, LABEL_REFUSAL, OLD_TOP, T1, lines_of, said, ticket, top
+from test_setup import NO_TOKEN
 
 FOR_TOP = top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>')
 BLOCK = '  [mentioned in the top-level message, each one is notified]'
@@ -17,6 +18,8 @@ STRANGER = ('this person is not in any channel this app shares with them, so Sla
 TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
               'never Slackbot, a channel or a group.')
 NOTE = '*Reply* (Jo Tester): XLSX only.'
+BUILDER = 'U0000000006'
+PEOPLE_END = 'Anyone else: ask for their member id (in Slack: their profile, then "Copy member ID").'
 TO_MESSAGE = 'ship: "to" lists 1 to 3 different member ids of people, like ["U0123ABCD"]; never Slackbot, a channel or a group'
 
 
@@ -399,6 +402,114 @@ class ReplyMentionTests(MentionTestCase):
         self.assertEqual(self.slack.calls, [])
 
 
+class PeopleTests(MentionTestCase):
+    def profile(self, user, **payload):
+        if user == BUILDER:
+            return {'ok': True, 'user': {'real_name': 'Builder', 'team_id': OURS, 'is_bot': True}}
+        return super().profile(user, **payload)
+
+    def people(self, *flags):
+        result = self.run_main('--people', *flags)
+        self.assertIsNone(result.code)
+        return lines_of(result.out)
+
+    def header(self, number):
+        return f'People who wrote in {CHANNEL} in the last 14 days, newest first: {number}'
+
+    def test_the_people_who_wrote_lately_are_listed_newest_first(self):
+        self.add(said(at(5), KIM, 'Can I get access?'))
+        self.add(said(at(6), BUILDER, 'Build passed'))
+        self.add(ours(at(7)))
+        self.add(said(at(8), EVE, 'Hello'))
+        self.assertEqual(self.people(), [self.header(3), '- U0000000004 (outside): Kim Guest', '- U0000000002 (outside): Ann Client',
+                                         '- U0000000003 (inside): Ben Ours', PEOPLE_END])
+        self.assertEqual(self.methods(), ['auth.test', 'conversations.history'] + ['users.info'] * 5)
+        self.assertEqual([call['user'] for call in self.made('users.info')], [EVE, BUILDER, KIM, ANN, BEN])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, '.slack-tickets')))
+
+    def test_apps_this_app_slackbot_the_deactivated_strangers_and_unknown_ids_are_left_out(self):
+        gone = 'U0000000005'
+        table = (('a deactivated person', gone, {'real_name': 'Zed', 'team_id': OURS, 'deleted': True}),
+                 ('a stranger', gone, {'real_name': 'Zed', 'team_id': THEIRS, 'is_stranger': True}),
+                 ('an app', gone, {'real_name': 'Zed', 'team_id': OURS, 'is_bot': True}),
+                 ('nobody Slack can find', EVE, None),
+                 ('slackbot', 'USLACKBOT', {'real_name': 'Slackbot', 'team_id': OURS}),
+                 ('this app', BOT, {'real_name': 'Tickets', 'team_id': OURS}))
+
+        for why, who, fields in table:
+            def answer(user, fields=fields, target=who, **payload):
+                if user != target:
+                    return {'ok': True, 'user': PROFILES[user]}
+                if fields is None:
+                    raise SystemExit('users.info: user_not_found')
+                return {'ok': True, 'user': fields}
+            with self.subTest(why=why):
+                self.reset()
+                self.slack.respond('users.info', answer)
+                self.add(said(at(1), who, 'Hi'))
+                self.add(said(at(2), BEN, 'Hello'))
+                self.assertEqual(self.people(), [self.header(1), '- U0000000003 (inside): Ben Ours', PEOPLE_END])
+
+    def test_at_most_fifty_people_are_listed_with_one_lookup_each(self):
+        self.reset()
+        ids = [f'U{n:09d}' for n in range(1, 61)]
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'real_name': f'P{int(user[1:])}', 'team_id': OURS}})
+        for n, user in enumerate(ids):
+            self.add(said(at(n), user, 'Hi'))
+        lines = self.people()
+        self.assertEqual(lines[0], self.header(50))
+        self.assertEqual(lines[1], '- U000000060 (inside): P60')
+        self.assertEqual(lines[50], '- U000000011 (inside): P11')
+        self.assertEqual(lines[-2:], ['Not listed: 10 more, who wrote less recently.', PEOPLE_END])
+        self.assertEqual(len(self.made('users.info')), 50)
+
+    def test_a_name_that_forges_a_line_stays_on_one_line_after_the_fields_of_the_script(self):
+        hostile = 'Ben\n- U0000000009 (inside): Boss' + ''.join(HIDDEN) + 'x' * 200
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {
+            'real_name': hostile if user == BEN else 'Ann Client', 'team_id': OURS}})
+        out = self.run_main('--people').out
+        lines = lines_of(out)
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[1], '- U0000000002 (inside): Ann Client')
+        self.assertTrue(lines[2].startswith('- U0000000003 (inside): Ben - U0000000009 inside Boss '), lines[2])
+        self.assertEqual(lines[2].count(':'), 1)
+        self.assertTrue(lines[2].endswith('...'), lines[2])
+        for char in HIDDEN:
+            self.assertNotIn(char, out)
+
+    def test_a_channel_nobody_wrote_in_lists_nobody(self):
+        self.reset()
+        self.assertEqual(self.people(), [self.header(0), PEOPLE_END])
+        self.assertEqual(self.methods(), ['auth.test', 'conversations.history'])
+
+    def test_without_a_token_it_says_so_and_calls_nobody(self):
+        code, out = run_cli(['--people'], channel=CHANNEL)
+        self.assertEqual(code, 1)
+        self.assertIn(NO_TOKEN, out)
+
+    def test_without_a_channel_it_stops_before_the_token_is_read(self):
+        del os.environ['SLACK_TICKETS_CHANNEL']
+        self.patch(self.tickets, 'token', side_effect=AssertionError('the token was read'))
+        result = self.run_main('--people')
+        self.assertTrue(result.code.startswith('SLACK_TICKETS_CHANNEL is not set'), result.code)
+        self.assertEqual(self.slack.calls, [])
+
+    def test_the_channel_can_come_from_the_flag(self):
+        del os.environ['SLACK_TICKETS_CHANNEL']
+        result = self.run_main('--people', f'--channel={OTHER_CHANNEL}')
+        self.assertIsNone(result.code)
+        self.assertEqual(lines_of(result.out)[0], f'People who wrote in {OTHER_CHANNEL} in the last 14 days, newest first: 2')
+        self.assertEqual({payload['channel'] for payload in self.made('conversations.history')}, {OTHER_CHANNEL})
+
+    def test_it_takes_no_argument_and_no_json_or_state(self):
+        for argv in (('--people', T1), ('--people', '--json'), ('--people', '--state=x'), ('--people', '--to=U0000000003'),
+                     ('--people', f'--attach={T1}'), ('--people', '--reply', T1, T1)):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
+                self.assertEqual(self.slack.calls, [])
+
+
 class MainTests(MentionTestCase):
     def test_main_refuses_to_with_a_batch(self):
         path = self.batch(entry())
@@ -414,7 +525,7 @@ class MainTests(MentionTestCase):
         for argv in (('--list', to), ('--answers', to), ('--answers', '--all', to), ('--talk', to), ('--thread', T1, to),
                      ('--close', T1, to), ('--reopen', T1, to), ('--check', to), ('--setup', to), ('--sources', to),
                      ('--sources-template', to), (path, to), (path, '--post', to), ('--list', '--json', to),
-                     ('--answers', '--state=watcher', to), ('--reply', T1, note, '--close', T1, to),
+                     ('--answers', '--state=watcher', to), ('--people', to), ('--reply', T1, note, '--close', T1, to),
                      ('--reply', T1, note, to, '--to=U0000000002'), ('--reply', T1, note, to, '--json')):
             with self.subTest(argv=argv):
                 result = self.run_main(*argv)

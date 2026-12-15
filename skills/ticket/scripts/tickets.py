@@ -11,6 +11,7 @@
   tickets.py --talk --all          every such thread of the last 14 days (the newest 10)
   tickets.py --talk --peek         as --talk, without remembering what was shown
   tickets.py --thread <ts>         one thread in full: any top-level message of the channel
+  tickets.py --people              who wrote in the channel in the last 14 days (the newest 50), with each member id, for a mention
   tickets.py --reply <ts> note.txt         dry run of a reply in a thread, a ticket's or any other: shows the message it starts with
   tickets.py --reply <ts> note.txt --post  posts it (a reply outside a ticket's thread starts with "*Reply* (<name>): ")
   tickets.py --reply <ts> note.txt --attach=<image>        dry run of a reply that also puts one PNG or JPEG in the thread
@@ -99,10 +100,10 @@ NAMED_STATES = 50  # the callers' own states whose read bound --reopen moves bac
 NAMES_LISTED = 5  # of the states it leaves, named in the line that says so
 FILES_LISTED = 5  # file names per message in JSON
 FILE_LENGTH = 60
-ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--reply',
+ORDER = ('--setup', '--sources-template', '--sources', '--check', '--list', '--answers', '--talk', '--thread', '--people', '--reply',
          '--close', '--reopen')  # the order main() runs them in
-FLAGS = frozenset(('--list', '--answers', '--all', '--peek', '--talk', '--thread', '--reply', '--close', '--post', '--check', '--setup',
-                   '--sources', '--sources-template', '--json', '--reopen'))
+FLAGS = frozenset(('--list', '--answers', '--all', '--peek', '--talk', '--thread', '--people', '--reply', '--close', '--post', '--check',
+                   '--setup', '--sources', '--sources-template', '--json', '--reopen'))
 CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
 LINE_BREAKS = re.compile(r'[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]')
 # Not Cn (unassigned): an old Python's tables would take a new emoji for one.
@@ -125,6 +126,8 @@ NOT_SEEN = (f'Not seen here in the last {WINDOW_DAYS} days: Slack notifies a men
 NOT_CHECKED = 'Not checked without a token: who these member ids are. With a token the dry run and the post check each one.'
 TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
               'never Slackbot, a channel or a group.')
+PEOPLE = 50  # people --people lists
+PEOPLE_END = 'Anyone else: ask for their member id (in Slack: their profile, then "Copy member ID").'
 IMAGE_LIMIT = 10_000_000
 PATH_REFUSAL = 'its path is empty or holds a control character'
 DOT_REFUSAL = 'it is in a folder, or has a name, that starts with a dot'
@@ -1415,6 +1418,30 @@ def mention_lines(to, notified, seen):
     return lines + ([NOT_SEEN] if any(user not in seen for user, _, _ in notified) else [])
 
 
+def people_list():
+    """--people: who wrote in the channel in the last WINDOW_DAYS days, newest first, at most PEOPLE, with the member id a
+    mention takes, the side and the Slack name, fresh from users.info. Apps, Slackbot, deactivated people, strangers and ids
+    Slack cannot find are left out. Writes no state."""
+    channel, tok = channel_id(), token()
+    own = us(tok)
+    ids = channel_people(channel, tok, own)
+    people = People(tok, {}, own)
+    rows = []
+    for user in ids[:PEOPLE]:
+        profile = people.profile(user)
+        if (user == SLACKBOT or not isinstance(profile, dict) or not profile or profile.get('deleted') or profile.get('is_bot')
+                or profile.get('is_stranger')):
+            continue
+        side = people.side({'user': user})
+        rows.append(f'- {user} ({side}): {shown_name(people.known(user), user)}')
+    print(f'People who wrote in {channel} in the last {WINDOW_DAYS} days, newest first: {len(rows)}')
+    for row in rows:
+        print(row)
+    if len(ids) > PEOPLE:
+        print(f'Not listed: {len(ids) - PEOPLE} more, who wrote less recently.')
+    print(PEOPLE_END)
+
+
 def listing(json_form=False):
     """One line per open ticket, or one JSON document. Claude Code loads it into the skill's text, so it never exits with an error."""
     if json_form:
@@ -2358,6 +2385,10 @@ def main():
         if len(args) != 1:
             sys.exit(__doc__)
         show_thread(args[0], '--json' in flags)
+    elif '--people' in flags:
+        if args:
+            sys.exit(__doc__)
+        people_list()
     elif '--reply' in flags:
         if len(args) != 2:
             sys.exit(__doc__)

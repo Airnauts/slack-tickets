@@ -674,7 +674,7 @@ class GateTests(JsonTestCase):
         batch = self.write_json('batch.json', {'tickets': []})
         for argv in (('--list', '--jsn'), ('--list', '--json=1'), ('--answers', '--state', '--json'), ('--list', '--reopen=1'),
                      ('--json',), ('--check', '--json'), ('--setup', '--json'), ('--sources', '--json'), ('--close', T1, '--json'),
-                     ('--reply', T1, note, '--json'), (batch, '--json'), (batch, '--post', '--json')):
+                     ('--reply', T1, note, '--json'), (batch, '--json'), (batch, '--post', '--json'), ('--people', '--json')):
             with self.subTest(argv=argv):
                 result = self.run_main(*argv)
                 self.assertEqual(result.code, self.tickets.__doc__)
