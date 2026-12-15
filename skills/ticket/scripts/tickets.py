@@ -1054,6 +1054,12 @@ def recorded(state):
     return [state.get('ts'), bool(state.get('details_ts')), 'file_share' in state, state.get('file_share')]
 
 
+def check_people(tok, to_check):
+    """The token's own ids, and mentioned() for each ticket id in to_check, which maps it to the member ids of its "to"."""
+    own = us(tok)
+    return own, {key: mentioned(tok, ids, own, f'{cut(one_line(key), 60)}: ') for key, ids in to_check.items()}
+
+
 def post(path, flags):
     batch = load(path)
     tickets = batch.get('tickets', [])
@@ -1096,8 +1102,7 @@ def post(path, flags):
             except SystemExit:
                 tok = None  # the dry run still shows the ids without a token
             if tok:
-                own = us(tok)
-                checked = {key: mentioned(tok, ids, own, f'{cut(one_line(key), 60)}: ') for key, ids in to_check.items()}
+                own, checked = check_people(tok, to_check)
                 seen = set(channel_people(channel, tok, own))
         for t in tickets:
             print(f'--- {t["id"]} ({mark(done.get(t["id"], {}), t.get("attach"))})\n{top_text(t)}\n  [thread]\n{details_text(t)}\n')
@@ -1119,10 +1124,8 @@ def post(path, flags):
         return
 
     tok = token()
-    if to_check:
-        own = us(tok)
-        for key, ids in to_check.items():  # every person is checked again, before anything is uploaded or posted
-            mentioned(tok, ids, own, f'{cut(one_line(key), 60)}: ')
+    if to_check:  # every person is checked again, before anything is uploaded or posted
+        check_people(tok, to_check)
     uploaded = {}  # this run's own uploads: a share only ever uses one of these, never an id read back from the result file
     for t in tickets:  # every image goes up first, private to the app, so a refused upload stops the run before any text
         if t['id'] in images and 'file_share' not in done.get(t['id'], {}):
@@ -1386,6 +1389,15 @@ def channel_people(channel, tok, own):
     return sorted(found, key=lambda user: -float(found[user]))
 
 
+def unreachable(profile):
+    """Why users.info's profile is no person a mention may notify, or '' when it is one."""
+    return ('Slack cannot find this person' if not isinstance(profile, dict) or not profile
+            else 'this person is deactivated' if profile.get('deleted')
+            else 'this is an app, not a person' if profile.get('is_bot')
+            else 'this person is not in any channel this app shares with them, so Slack would notify nobody. '
+                 'Add them to the channel first, or tag them by hand' if profile.get('is_stranger') else '')
+
+
 def mentioned(tok, ids, own, where=''):
     """Each member id a post mentions, checked with Slack just before it is shown or posted: (id, name, side) per person, the
     name fresh from users.info, never a remembered one. Stops with "Not posted:" on an id that is not a person this app may
@@ -1399,11 +1411,7 @@ def mentioned(tok, ids, own, where=''):
             profile = people.profile(user)
         except UNSURE as stop:
             sys.exit(f'Not posted: {where}{user}: this person could not be checked ({reason(stop)}).')
-        why = ('Slack cannot find this person' if not isinstance(profile, dict) or not profile
-               else 'this person is deactivated' if profile.get('deleted')
-               else 'this is an app, not a person' if profile.get('is_bot')
-               else 'this person is not in any channel this app shares with them, so Slack would notify nobody. '
-                    'Add them to the channel first, or tag them by hand' if profile.get('is_stranger') else '')
+        why = unreachable(profile)
         if why:
             sys.exit(f'Not posted: {where}{user}: {why}.')
         found.append((user, shown_name(people.known(user), user), people.side({'user': user})))
@@ -1430,8 +1438,7 @@ def people_list():
     rows = []
     for user in ids[:PEOPLE]:
         profile = people.profile(user)
-        if (user == SLACKBOT or not isinstance(profile, dict) or not profile or profile.get('deleted') or profile.get('is_bot')
-                or profile.get('is_stranger')):
+        if user == SLACKBOT or unreachable(profile):
             continue
         side = people.side({'user': user})
         rows.append(f'- {user} ({side}): {shown_name(people.known(user), user)}')
@@ -1503,6 +1510,11 @@ def addressed(t):
     lines = clean(t.get('text') or '').lstrip().split('\n')
     part = next((part for part in fields(lines[1:]) if part.startswith('For:')), '')
     return list(dict.fromkeys(MENTION(part)))[:MENTIONS]
+
+
+def addressees(t, names):
+    """addressed(t) as (id, name) pairs, with the names already known; None for one that is not."""
+    return [(user, names.get(user)) for user in addressed(t)]
 
 
 def to_json(pairs):
@@ -1947,7 +1959,7 @@ def answers_data(flags, json_form=False):
         if not fetched and ticket.get('reply_count'):  # shown for its hints alone: its thread is read once, for the route
             thread = replies(channel, tok, ticket['ts'])[1:]
         lines = people.plain(ticket['text']).split('\n')
-        to = [(user, people.names.get(user)) for user in addressed(ticket)]
+        to = addressees(ticket, people.names)
         poster = None if ticket.get('bot_id') else people.name(ticket.get('user'))
         said = [(reply, people.plain(reply.get('text')), people.known(reply.get('user'))) for reply in fresh]
         noted = [(m, cut(one_line(people.plain(m.get('text'), look_up=False)), HINT_LENGTH), people.known(m.get('user')))
@@ -2123,8 +2135,8 @@ def list_json(found):
     return {'channel': found['channel'], 'state': found['name'] or None, 'read_from': stamp(found['since']),
             'open': len(found['open']),
             'tickets': [ticket_json(t, poster_json(t, people, look_up=False), found['state']['seen'], False,
-                                    permalink(people.own, found['channel'], t['ts']),
-                                    [(user, people.names.get(user)) for user in addressed(t)]) for t in found['open']],
+                                    permalink(people.own, found['channel'], t['ts']), addressees(t, people.names))
+                       for t in found['open']],
             'lookalikes': lookalike_count(found['messages']), 'conversation': conversation_count(found['messages'])}
 
 
@@ -2157,7 +2169,7 @@ def thread_json(found):
     people = found['people']
     return {'channel': found['channel'], 'ts': found['ts'], 'permalink': permalink(people.own, found['channel'], found['ts']),
             'is_ticket': is_ticket(found['top']), 'route': found['route'],
-            'to': to_json([(user, people.names.get(user)) for user in addressed(found['top'])] if is_ticket(found['top']) else []),
+            'to': to_json(addressees(found['top'], people.names) if is_ticket(found['top']) else []),
             'reply_count': int(thread_size(found['top'], len(found['later']))),
             'messages': [sided_json(item, people) for item in found['entries']],
             'earlier_not_shown': len(found['later']) - len(found['listed']), 'long_thread': bool(found['more'])}
