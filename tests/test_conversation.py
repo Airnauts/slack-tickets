@@ -605,6 +605,14 @@ class TalkTests(ConversationTestCase):
         self.assertEqual(self.talk(), QUIET + ['Older than two weeks now, last word still outside or unknown: 1 thread. '
                                                'tickets.py --thread <ts> reads one.'])
 
+    def test_the_calls_of_a_run_keep_their_order(self):
+        self.add(said(ASK, ANN, 'Which export formats?'), said(at(1), BEN, 'XLSX only.'))
+        self.add(said(at(2), KIM, 'Can I get access?'))
+        self.assertEqual(len(self.talk()), 6)
+        self.assertEqual(self.slack.methods(), ['conversations.history', 'auth.test', 'conversations.replies', 'users.info',
+                                                'users.info', 'users.info'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [BEN, ANN, KIM])
+
     def test_a_name_cannot_carry_fields_of_its_own(self):
         self.slack.respond('users.info', {'ok': True, 'user': {'real_name': FORGED, 'team_id': THEIRS}})
         self.add(said(ASK, ANN, 'Question'), said(at(1), ANN, 'Again'))
@@ -691,6 +699,12 @@ class ThreadTests(ConversationTestCase):
         lines = self.thread()
         self.assertTrue(lines[1].endswith(' | unknown: someone'), lines[1])
         self.assertTrue(lines[3].endswith(' | unknown: someone'), lines[3])
+
+    def test_the_calls_keep_their_order(self):
+        self.add(said(ASK, ANN, 'Which export formats?'), said(at(1), BEN, 'XLSX only.'))
+        self.assertEqual(len(self.thread()), 5)
+        self.assertEqual(self.slack.methods(), ['conversations.replies', 'auth.test', 'conversations.replies', 'users.info', 'users.info'])
+        self.assertEqual([p['user'] for p in self.slack.made('users.info')], [ANN, BEN])
 
     def test_a_name_cannot_carry_fields_of_its_own(self):
         self.slack.respond('users.info', {'ok': True, 'user': {'real_name': FORGED, 'team_id': THEIRS}})

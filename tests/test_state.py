@@ -5,11 +5,13 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import unittest
 from unittest import mock
 
-from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, TicketsTestCase, clean_git_environment
+from helpers import ARABIC_INDIC_TS, CHANNEL, OTHER_CHANNEL, TicketsTestCase, clean_git_environment, within
+from test_list_answers import US, SlackTestCase, ticket
 
 EMPTY = {'names': {}, 'seen': {}, 'hinted': {}, 'waiting': {}, 'oldest_open': {}}
 needs_git = unittest.skipUnless(shutil.which('git'), 'git is not installed')
@@ -57,11 +59,11 @@ class StateTestCase(TicketsTestCase):
         with open(os.path.join('.slack-tickets', 'state.json'), 'w', encoding='utf-8') as out:
             out.write(text)
 
-    def remember_quietly(self, state):
+    def remember_quietly(self, state, name=''):
         """remember() with what it prints returned."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.tickets.remember(state)
+            self.tickets.remember(state, name)
         return out.getvalue()
 
 
@@ -343,6 +345,31 @@ class TrackedStateTests(StateTestCase):
         self.assertEqual(self.read(repo), self.PLANTED)
         self.assertEqual(self.read(tree), self.FRESH)
 
+    def committed_in_other_case(self, committed, read_as, name):
+        """A repository whose branch carries .slack-tickets/<committed>, which a case-blind file system opens as read_as."""
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(os.path.join(repo, '.slack-tickets'))
+        make_repo(repo)
+        planted = os.path.join(repo, '.slack-tickets', committed)
+        with open(planted, 'w', encoding='utf-8') as out:
+            json.dump(self.PLANTED, out)
+        if not os.path.exists(os.path.join(repo, '.slack-tickets', read_as)):
+            self.skipTest('this file system tells letter cases apart')
+        git('add', '-f', os.path.join('.slack-tickets', committed), cwd=repo)
+        commit('plant', repo)
+        os.chdir(repo)
+        self.assertEqual(self.tickets.recall(name), EMPTY)
+        out = self.remember_quietly(self.FRESH, name)
+        self.assertIn('git tracks it', out)
+        with open(planted, encoding='utf-8') as source:
+            self.assertEqual(json.load(source), self.PLANTED)
+
+    def test_a_committed_state_file_in_other_letter_case_is_not_read_or_changed(self):
+        self.committed_in_other_case('STATE.json', 'state.json', '')
+
+    def test_a_committed_named_file_in_other_letter_case_is_not_read_or_changed(self):
+        self.committed_in_other_case('State-w.json', 'state-w.json', 'w')
+
     def test_an_ignore_file_that_does_not_ignore_the_state_gets_no_state_written(self):
         repo = os.path.join(self.tmp, 'repo')
         os.makedirs(os.path.join(repo, '.slack-tickets'))
@@ -357,6 +384,16 @@ class TrackedStateTests(StateTestCase):
         self.assertIn('git would not ignore it', out)
         self.assertFalse(os.path.exists(self.state_file(repo)))
 
+    def test_a_caller_that_asks_git_for_literal_pathspecs_does_not_hide_a_tracked_file(self):
+        repo = os.path.join(self.tmp, 'repo')
+        os.makedirs(repo)
+        make_repo(repo)
+        self.commit_state(repo, json.dumps(self.PLANTED))
+        os.chdir(repo)
+        with mock.patch.dict(os.environ, {'GIT_LITERAL_PATHSPECS': '1'}):
+            self.assertTrue(self.tickets.tracked(self.state_file(repo)))
+            self.assertEqual(self.tickets.recall(), EMPTY)
+
     def test_without_git_on_the_path_saving_and_reading_back_still_work(self):
         plain = os.path.join(self.tmp, 'plain')
         os.makedirs(plain)
@@ -364,6 +401,51 @@ class TrackedStateTests(StateTestCase):
         with mock.patch.dict(os.environ, {'PATH': os.path.join(self.tmp, 'nothing-here')}):
             self.assertEqual(self.remember_quietly(self.FRESH), '')
             self.assertEqual(self.tickets.recall(), self.FRESH)
+
+
+class StateFileDefenceTests(StateTestCase):
+    """A state file is opened as the register is: through no link, without waiting on a pipe, only a plain file of at
+    most 1 MB. --list reads it too and never fails, so what is refused counts as nothing remembered."""
+    BOUND = {'oldest_open': {CHANNEL: '1700000000.000100'}}
+
+    def fresh(self):
+        os.makedirs('.slack-tickets')
+        return os.path.join('.slack-tickets', 'state.json')
+
+    def test_a_named_pipe_in_the_place_of_the_state_is_not_waited_for(self):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('named pipes are not available here')
+        os.mkfifo(self.fresh())
+        with within(10):
+            self.assertEqual(self.tickets.recall(), EMPTY)
+
+    def test_a_state_over_one_megabyte_is_not_read(self):
+        with open(self.fresh(), 'w', encoding='utf-8') as out:
+            json.dump(dict(self.BOUND, names={'U1': 'x' * 2_000_000}), out)
+        self.assertEqual(self.tickets.recall(), EMPTY)
+
+    def test_a_state_of_exactly_one_megabyte_is_read(self):
+        path = self.fresh()
+        head, tail = '{"names": {"U1": "', '"}}'
+        with open(path, 'w', encoding='utf-8') as out:
+            out.write(head + 'x' * (1_000_000 - len(head) - len(tail)) + tail)
+        self.assertEqual(os.path.getsize(path), 1_000_000)
+        self.assertEqual(len(self.tickets.recall()['names']['U1']), 1_000_000 - len(head) - len(tail))
+
+    def test_a_state_with_a_second_name_is_not_read(self):
+        other = self.write('other.json', json.dumps(self.BOUND))
+        try:
+            os.link(other, self.fresh())
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest('hard links are not available here')
+        self.assertEqual(self.tickets.recall(), EMPTY)
+
+    def test_a_value_json_cannot_hold_leaves_the_file_as_it_was(self):
+        path = self.write('x.json', '{"a": 1}')
+        with self.assertRaises(TypeError):
+            self.tickets.save(path, {'a': {1, 2}})
+        with open(path, encoding='utf-8') as source:
+            self.assertEqual(source.read(), '{"a": 1}')
 
 
 class StatePathOutsideGitTests(StateTestCase):
@@ -512,6 +594,110 @@ class StateContentTests(StateTestCase):
         os.chdir(gone)
         os.rmdir(gone)
         self.assertEqual(self.tickets.recall(), EMPTY)
+
+
+class StateWriteDefenceTests(SlackTestCase):
+    """A state file is written under the checks it is read with: nothing that a read refuses is opened for writing, and a pipe is
+    never waited for. A refused path costs the remembering, as any unwritable state does, and not the answers just printed."""
+    NOTE = 'What was shown could not be remembered ('
+    PLACES = (('', '.slack-tickets/state.json'), ('--state=w', '.slack-tickets/state-w.json'))
+
+    def setUp(self):
+        super().setUp()
+        self.history(ticket('1700000000.000100'))
+        self.slack.respond('auth.test', US)
+
+    def answers(self, flag):
+        with within(10):
+            return self.run_main('--answers', *([flag] if flag else []))
+
+    def pipe_at(self, path):
+        if not hasattr(os, 'mkfifo'):
+            self.skipTest('named pipes are not available here')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.mkfifo(path)
+
+    def assert_refused(self, result, path):
+        self.assertIsNone(result.code)
+        self.assertTrue(result.out.startswith('No new replies.\n1 ticket open.\n' + self.NOTE + path), result.out)
+        self.assertTrue(result.out.endswith(' The same replies will show as new next time.\n'), result.out)
+
+    def test_a_named_pipe_in_the_place_of_a_state_is_not_written_to_or_waited_for(self):
+        for flag, path in self.PLACES:
+            with self.subTest(path=path):
+                self.pipe_at(path)
+                self.assert_refused(self.answers(flag), os.path.join(self.tmp, path))
+                self.assertTrue(stat.S_ISFIFO(os.lstat(path).st_mode))
+                os.remove(path)
+
+    def test_a_folder_in_the_place_of_a_state_is_left_as_it_is(self):
+        for flag, path in self.PLACES:
+            with self.subTest(path=path):
+                os.makedirs(os.path.join(path, 'inside'))
+                self.assert_refused(self.answers(flag), os.path.join(self.tmp, path))
+                self.assertEqual(os.listdir(path), ['inside'])
+                shutil.rmtree(path)
+
+    def test_a_state_with_a_second_name_is_not_written_through(self):
+        other = self.write('other.json', '{"keep": "me"}')
+        for flag, path in self.PLACES:
+            with self.subTest(path=path):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                try:
+                    os.link(other, path)
+                except (OSError, NotImplementedError, AttributeError):
+                    self.skipTest('hard links are not available here')
+                self.assert_refused(self.answers(flag), os.path.join(self.tmp, path))
+                self.assertEqual(self.read_json('other.json'), {'keep': 'me'})
+                os.remove(path)
+
+    def test_a_state_over_one_megabyte_is_not_overwritten(self):
+        for flag, path in self.PLACES:
+            with self.subTest(path=path):
+                text = '{"names": {"U1": "' + 'x' * 2_000_000 + '"}}'
+                self.write(path, text)
+                self.assert_refused(self.answers(flag), os.path.join(self.tmp, path))
+                with open(path, encoding='utf-8') as source:
+                    self.assertEqual(source.read(), text)
+                os.remove(path)
+
+    def test_the_list_still_prints_with_a_pipe_or_a_folder_in_the_place_of_a_state(self):
+        for flag, path in self.PLACES:
+            for kind in ('pipe', 'folder'):
+                with self.subTest(path=path, kind=kind):
+                    if kind == 'pipe':
+                        self.pipe_at(path)
+                    else:
+                        os.makedirs(path)
+                    with within(10):
+                        result = self.run_main('--list', *([flag] if flag else []))
+                    self.assertIsNone(result.code)
+                    self.assertIn(': 1 open', result.out)
+                    shutil.rmtree(path) if kind == 'folder' else os.remove(path)
+
+    def test_an_ordinary_state_is_still_written_over_what_it_held(self):
+        for flag, path in self.PLACES:
+            with self.subTest(path=path):
+                self.write(path, '{"seen": {}, "names": {}, "junk": "' + 'x' * 500 + '"}')  # longer than what replaces it
+                self.assertEqual(self.answers(flag).out, 'No new replies.\n1 ticket open.\n')
+                self.assertEqual(self.read_json(path), {'names': {}, 'seen': {}, 'hinted': {}, 'waiting': {},
+                                                       'oldest_open': {CHANNEL: '1700000000.000100'}})
+                os.remove(path)
+
+    @needs_git
+    def test_a_pipe_in_the_shared_place_leaves_the_state_in_this_checkouts_own_copy(self):
+        repo, tree = os.path.join(self.tmp, 'repo'), os.path.join(self.tmp, 'tree')
+        os.makedirs(repo)
+        make_repo(repo)
+        git('worktree', 'add', '-q', tree, cwd=repo)
+        self.pipe_at(os.path.join(repo, '.slack-tickets', 'state.json'))
+        os.chdir(tree)
+        out = self.answers('').out
+        self.assertTrue(out.startswith('No new replies.\n1 ticket open.\nRemembered in this checkout only ('), out)
+        self.assertIn('The shared file could not be used', out)
+        self.assertNotIn(self.NOTE, out)
+        self.assertEqual(self.read_json(os.path.join(tree, '.slack-tickets', 'state.json'))['oldest_open'], {CHANNEL: '1700000000.000100'})
+        self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(repo, '.slack-tickets', 'state.json')).st_mode))
 
 
 if __name__ == '__main__':
