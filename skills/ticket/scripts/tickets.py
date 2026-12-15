@@ -17,6 +17,7 @@
   tickets.py --reply <ts> note.txt --attach=<image>        dry run of a reply that also puts one PNG or JPEG in the thread
   tickets.py --reply <ts> note.txt --attach=<image> --post --code=<code>   posts it, when the code is the dry run's
   tickets.py --reply <ts> note.txt --to=<id>[,<id>...]   a reply that mentions 1 to 3 people; it ends with "*For:* <@id>"
+  tickets.py --reply <ts> note.txt --to=<id> --post --code=<code>   posts it, when the code is the dry run's
   tickets.py --close <ts>          marks a ticket closed with a check mark (the top-level message's timestamp)
   tickets.py --reopen <ts>         takes this app's check mark off a ticket, so it is open again
   tickets.py --check               says which channel and whose token (never prints the token), and whether images can be attached
@@ -28,6 +29,7 @@
   tickets.py ... --state=<name>    with --list, --answers or --talk: a state of the caller's own, see below
   tickets.py ...                   at most one of --reply, --close and --reopen in a call
   tickets.py ...                   --attach= and --to= only with --reply, --code= only with --post, each once
+  tickets.py --people              takes no other option than --channel=
 
 Configuration, two environment variables (in Claude Code: the project's .claude/settings.local.json, key "env"):
   SLACK_TICKETS_CHANNEL   the channel's id, for example C0123456789
@@ -39,14 +41,14 @@ letters, digits and hyphens: what it was shown is then kept in .slack-tickets/st
 
 batch.json: {"tickets": [{"id": "refund-wording", "top": "...", "details": "...", "route": "app#12", "to": ["U0123ABCD"]}]}
 Texts are Slack mrkdwn: *bold* with single asterisks (the question and each label), one line per field,
-nobody mentioned in them, and the top-level message says who asked ("*Asked by:* <name>").
+nobody mentioned in them (not even @channel, @here, @everyone or @group), and the top-level message says who asked ("*Asked by:* <name>").
 "route" (optional) is the work item the question belongs to, <repo>#<number> or an issue key like ENG-1405; it is
 posted as the Details' last line, "*Tracked in:* <route>".
 "to" (optional) names 1 to 3 people to notify, by member id (U or W, then capitals and digits; never Slackbot). Each is
 checked with Slack before a dry run shows it and before a post, and "*For:* <@id>" is added at the end of the field line.
 "attach" (optional) is one PNG or JPEG of at most 10 MB, read from the batch file's folder when relative; its metadata
-is removed and it goes into the thread after the Details as image-1.png or image-1.jpg. A post that carries an image
-needs --code=<code>, the post code its dry run printed.
+is removed and it goes into the thread after the Details as image-1.png or image-1.jpg. A post that carries an image, or a
+mention that it would post, needs --code=<code>, the post code its dry run printed. A batch may mention 10 different people.
 Results go to batch.result.json beside the batch. What --answers and --talk already showed, and where the oldest open ticket
 was, is kept in .slack-tickets/state.json in the project (the main checkout, when run in a git worktree).
 """
@@ -109,7 +111,8 @@ LINE_BREAKS = re.compile(r'[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]')
 # Not Cn (unassigned): an old Python's tables would take a new emoji for one.
 HIDDEN_CATEGORIES = frozenset(('Cf', 'Cc', 'Cs', 'Co'))
 EMOJI_GLUE = {0xfe0e: None, 0xfe0f: None, 0x200d: None}  # what an emoji in a reply may hold; clean() still blanks them
-INVISIBLE = re.compile('[\u3164\u115f\u1160\u2800\u034f]').search  # draw nothing, and no category rule catches them
+FILLERS = re.compile('[\u3164\u115f\u1160\u2800\u034f]')  # draw nothing, and no category rule catches them
+INVISIBLE = FILLERS.search
 TIMESTAMP = re.compile(r'[0-9]{10}\.[0-9]{6}').fullmatch
 CHANNEL_ID = re.compile(r'[CG][A-Z0-9]{6,}').fullmatch
 # A work item: a repository's issue or pull request (app#12, .github#3), or an issue key (ENG-1405, MY_PROJ-12). ASCII only,
@@ -128,6 +131,9 @@ NOT_CHECKED = 'Not checked without a token: who these member ids are. With a tok
 TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
               'never Slackbot, a channel or a group.')
 PEOPLE = 50  # people --people lists
+LOOKUPS = 80  # users.info calls --people makes, at most
+SIDE_ORDER = {INSIDE: 0, OUTSIDE: 1, UNKNOWN: 2}  # the order of --people's rows, before newest first
+BATCH_PEOPLE = 10  # different people one batch may mention
 PEOPLE_END = 'Anyone else: ask for their member id (in Slack: their profile, then "Copy member ID").'
 IMAGE_LIMIT = 10_000_000
 PATH_REFUSAL = 'its path is empty or holds a control character'
@@ -854,18 +860,24 @@ def post_code(parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=True, separators=(',', ':')).encode('ascii')).hexdigest()[:16]
 
 
-def check_code(flags, code, what):
-    """Stops a --post that carries an image when its --code= is missing or is not this post's; a code without an image too."""
+def check_code(flags, code, what, kind='an image'):
+    """Stops a --post that carries an image or a mention when its --code= is missing or is not this post's; a code without
+    either too. kind says which, for the refusal."""
     given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--code=')), None)
     if code is None:
         if given is not None:
             sys.exit('Not posted: --code= is for a post that carries an image, and this one carries none.')
         return
     if '--post' in flags and given is None:
-        sys.exit(f'Not posted: this {what} carries an image, so --post needs --code=<code>, the post code its dry run printed.')
+        sys.exit(f'Not posted: this {what} carries {kind}, so --post needs --code=<code>, the post code its dry run printed.')
     if '--post' in flags and given != code:  # the new code is never printed: a changed post needs a new dry run, shown
         sys.exit('Not posted: --code= is not the post code of what would be posted now: the text, the image or what is already posted '
                  'changed since that dry run. Run the dry run again.')
+
+
+def carries(image, mention):
+    """What a post carries that its --code= binds to the dry run: an image, a mention, or both."""
+    return ' and '.join(what for what, present in (('an image', image), ('a mention', mention)) if present)
 
 
 def refusal(word):
@@ -968,14 +980,17 @@ def top_text(t):
                if any(part.startswith(('Urgency:', 'Asked by:')) for part in fields(lines[n:n + 1]))), None)
     if at is None:  # not a ticket: problems() says so
         return top
-    lines[at] = f'{lines[at].rstrip()} \u00b7 {for_field(to)}'
+    line = lines[at]
+    lines[at] = re.sub(r'[\s\u00b7]+$', '', line) + f' \u00b7 {for_field(to)}' + ('\r' if line.endswith('\r') else '')
     return top[:len(top) - len(body)] + '\n'.join(lines)
 
 
 def shown_name(name, user):
-    """A Slack name for a line of the script's own, where it stands last: one line, without the marks that set off a field or
-    a person (as in People.who(), and the comma and brackets), cut; the id when nothing is left."""
-    return cut(' '.join(re.sub(r'[|\[\]:;,()]', ' ', one_line(name or '')).split()) or user, FIELD_LENGTH)
+    """A Slack name for a line of the script's own, where it stands last: normalised (a full-width colon is a colon), one line,
+    without the invisible fillers and the marks that set off a field or a person (as in People.who(), and the comma and
+    brackets), cut; the id when nothing is left or the name is not text."""
+    name = unicodedata.normalize('NFKC', name) if isinstance(name, str) else ''
+    return cut(' '.join(re.sub(r'[|\[\]:;,()]', ' ', FILLERS.sub('', one_line(name))).split()) or user, FIELD_LENGTH)
 
 
 def problems(tickets):
@@ -987,7 +1002,7 @@ def problems(tickets):
         top, details = t.get('top', ''), t.get('details', '')
         if not top.strip() or not details.strip():
             found.append(f'{t.get("id")}: both parts are required')
-        if '<@' in top or '<@' in details or '<!' in top or '<!' in details:
+        if '<@' in top or '<@' in details or '<!' in top or '<!' in details or BROADCAST(top) or BROADCAST(details):
             found.append(f"{t.get('id')}: nobody is mentioned in a ticket's text; a person to notify goes in \"to\", by member id")
         if not re.search(r'Asked by:\*? *[^\s*]', top):
             found.append(f'{t.get("id")}: the top-level message says who asked ("Asked by: <name>")')
@@ -1055,9 +1070,11 @@ def recorded(state):
 
 
 def check_people(tok, to_check):
-    """The token's own ids, and mentioned() for each ticket id in to_check, which maps it to the member ids of its "to"."""
+    """The token's own ids, and mentioned() for each ticket id in to_check, which maps it to the member ids of its "to". One
+    lookup per person for the whole run."""
     own = us(tok)
-    return own, {key: mentioned(tok, ids, own, f'{cut(one_line(key), 60)}: ') for key, ids in to_check.items()}
+    people = People(tok, {}, own)
+    return own, {key: mentioned(tok, ids, own, f'{cut(one_line(key), 60)}: ', people) for key, ids in to_check.items()}
 
 
 def post(path, flags):
@@ -1088,11 +1105,14 @@ def post(path, flags):
         sys.exit(f'Not posted: {one_line(result_path)} holds {who} that this run cannot trust: it names another channel, or a timestamp '
                  'that is not one. If the batch was posted to another channel, run it for that channel. '
                  'Do not move the file away unless every ticket in it should be posted again.')
+    to_check = {t['id']: t['to'] for t in tickets if t.get('to') and not done.get(t['id'], {}).get('ts')}
+    asked = {user for ids in to_check.values() for user in ids}
+    if len(asked) > BATCH_PEOPLE:
+        sys.exit(f'Not posted: this batch would mention {len(asked)} different people; at most {BATCH_PEOPLE} in one batch. Post it in parts.')
     code = post_code(['batch', channel, [[t['id'], top_text(t), details_text(t)]
                                           + ([images[t['id']]['name'], images[t['id']]['sha256']] if t['id'] in images else [None, None])
-                                          + recorded(done.get(t['id'], {})) for t in tickets]]) if images else None
-    check_code(flags, code, 'batch')
-    to_check = {t['id']: t['to'] for t in tickets if t.get('to') and not done.get(t['id'], {}).get('ts')}
+                                          + recorded(done.get(t['id'], {})) for t in tickets]]) if images or to_check else None
+    check_code(flags, code, 'batch', carries(images, to_check))
 
     if '--post' not in flags:
         checked, seen = {}, set()
@@ -1105,7 +1125,10 @@ def post(path, flags):
                 own, checked = check_people(tok, to_check)
                 seen = set(channel_people(channel, tok, own))
         for t in tickets:
-            print(f'--- {t["id"]} ({mark(done.get(t["id"], {}), t.get("attach"))})\n{top_text(t)}\n  [thread]\n{details_text(t)}\n')
+            idle = t.get('to') and t['id'] not in to_check
+            print(f'--- {t["id"]} ({mark(done.get(t["id"], {}), t.get("attach"))})\n{t["top"] if idle else top_text(t)}\n  [thread]\n{details_text(t)}\n')
+            if idle:
+                print('"to" is not used here: the top-level message is already posted.\n')
             if t['id'] in to_check:
                 print('  [mentioned in the top-level message, each one is notified]\n'
                       + '\n'.join(mention_lines(t['to'], checked.get(t['id']), seen)) + '\n')
@@ -1116,16 +1139,17 @@ def post(path, flags):
                 shown = attach if os.path.isabs(expanded) else f"{attach} (from the batch's folder: {joined})"
                 lines = image_lines(images[t['id']], joined if expanded == attach else attach, shown)
                 print('  [image, in the thread after the Details]\n' + '\n'.join(lines) + '\n')
-        if images:
-            print(f'Post code: {code}\nDry run: {count(len(tickets), "ticket")} and {count(len(images), "image")} for {channel}, '
-                  f'nothing posted. Add --post --code={code} to post.')
-        else:
-            print(f'Dry run: {count(len(tickets), "ticket")} for {channel}, nothing posted. Add --post to post.')
+        if code:
+            print(f'Post code: {code}')
+        if to_check:
+            different = f'{len(asked)} different {"person" if len(asked) == 1 else "people"}'
+            print(f'Mentions: {sum(len(ids) for ids in to_check.values())} in {count(len(to_check), "ticket")}, {different}.')
+        print(f'Dry run: {count(len(tickets), "ticket")}' + (f' and {count(len(images), "image")}' if images else '') + f' for {channel}, nothing posted. '
+              + (f'Add --post --code={code} to post.' if code else 'Add --post to post.'))
         return
 
     tok = token()
-    if to_check:  # every person is checked again, before anything is uploaded or posted
-        check_people(tok, to_check)
+    checked = check_people(tok, to_check)[1] if to_check else {}  # every person is checked again, before anything is uploaded or posted
     uploaded = {}  # this run's own uploads: a share only ever uses one of these, never an id read back from the result file
     for t in tickets:  # every image goes up first, private to the app, so a refused upload stops the run before any text
         if t['id'] in images and 'file_share' not in done.get(t['id'], {}):
@@ -1164,6 +1188,8 @@ def post(path, flags):
             link = state['link'] = call('chat.getPermalink', tok, read=True, channel=channel, message_ts=state['ts']).get('permalink')
             save(result_path, done)
         print(f'{t["id"]}: {link}')
+        for line in mentioned_lines(checked.get(t['id'])):
+            print(line)
         if image and state.get('file_share') != 'done':
             missing += 1
             print(not_attached(t['id'], state, link))
@@ -1307,7 +1333,7 @@ class People:
             found = self.profile(user)
             if found is None:
                 return None
-            self.names[user] = one_line(found.get('real_name') or found.get('name') or user)
+            self.names[user] = one_line(next((n for n in (found.get('real_name'), found.get('name')) if n and isinstance(n, str)), user))
         return self.names.get(user) or user or None
 
     def name(self, user):
@@ -1370,39 +1396,43 @@ class People:
 
 
 def writers(message):
-    """The member ids of a top-level message's author and of the people Slack lists in its reply_users."""
+    """The member ids of a top-level message's author, when the message is the author's own writing and no notice of the
+    channel (a join, a topic), and of the people Slack lists in its reply_users."""
     users = message.get('reply_users')
-    return [user for user in [message.get('user')] + (users if isinstance(users, list) else [])
-            if isinstance(user, str) and MEMBER_ID(user)]
+    author = [message.get('user')] if message.get('subtype') in (None, 'file_share', 'thread_broadcast') else []
+    return [user for user in author + (users if isinstance(users, list) else []) if isinstance(user, str) and MEMBER_ID(user)]
 
 
-def channel_people(channel, tok, own):
+def channel_people(channel, tok, own, thread=None):
     """Who wrote in the channel in the last WINDOW_DAYS days, newest first, by member id: each top-level message's author and
-    the people its reply_users names, from one read of the channel and no other call. This app's own user is left out."""
+    the people its reply_users names, and those of thread (a message the caller adds, however old), from one read of the
+    channel and no other call. Someone whose last leave is newer than their last writing is left out, and so is this app's own user."""
     cutoff = time.time() - WINDOW_DAYS * 86400
-    found = {}
-    for message in history(channel, tok, f'{cutoff:.6f}'):
+    found, left = {}, {}
+    for message in history(channel, tok, f'{cutoff:.6f}') + ([thread] if thread else []):
         last = max(message['ts'], stamp(message.get('latest_reply')) or message['ts'], key=float)
+        if message.get('subtype') in ('channel_leave', 'group_leave') and isinstance(message.get('user'), str):
+            left[message['user']] = max(left.get(message['user'], message['ts']), message['ts'], key=float)
         for user in writers(message):
             if user != own.get('user_id'):
                 found[user] = max(found.get(user, last), last, key=float)
-    return sorted(found, key=lambda user: -float(found[user]))
+    return sorted((user for user in found if user not in left or float(left[user]) < float(found[user])), key=lambda user: -float(found[user]))
 
 
-def unreachable(profile):
-    """Why users.info's profile is no person a mention may notify, or '' when it is one."""
-    return ('Slack cannot find this person' if not isinstance(profile, dict) or not profile
+def unreachable(profile, user):
+    """Why users.info's profile for user is no person a mention may notify, or '' when it is one."""
+    return ('Slack cannot find this person' if not isinstance(profile, dict) or profile.get('id') != user
             else 'this person is deactivated' if profile.get('deleted')
             else 'this is an app, not a person' if profile.get('is_bot')
             else 'this person is not in any channel this app shares with them, so Slack would notify nobody. '
                  'Add them to the channel first, or tag them by hand' if profile.get('is_stranger') else '')
 
 
-def mentioned(tok, ids, own, where=''):
+def mentioned(tok, ids, own, where='', people=None):
     """Each member id a post mentions, checked with Slack just before it is shown or posted: (id, name, side) per person, the
     name fresh from users.info, never a remembered one. Stops with "Not posted:" on an id that is not a person this app may
-    notify, or that could not be checked."""
-    people = People(tok, {}, own)
+    notify, or that could not be checked. people shares the lookups of one run."""
+    people = People(tok, {}, own) if people is None else people
     found = []
     for user in ids:
         if user == own.get('user_id'):
@@ -1411,7 +1441,7 @@ def mentioned(tok, ids, own, where=''):
             profile = people.profile(user)
         except UNSURE as stop:
             sys.exit(f'Not posted: {where}{user}: this person could not be checked ({reason(stop)}).')
-        why = unreachable(profile)
+        why = unreachable(profile, user)
         if why:
             sys.exit(f'Not posted: {where}{user}: {why}.')
         found.append((user, shown_name(people.known(user), user), people.side({'user': user})))
@@ -1427,26 +1457,40 @@ def mention_lines(to, notified, seen):
     return lines + ([NOT_SEEN] if any(user not in seen for user, _, _ in notified) else [])
 
 
+def mentioned_lines(notified):
+    """The lines that say who a post mentioned, from mentioned()'s answer, one per person."""
+    return [f'Mentioned: {user} ({side}): {name}' for user, name, side in notified or []]
+
+
 def people_list():
-    """--people: who wrote in the channel in the last WINDOW_DAYS days, newest first, at most PEOPLE, with the member id a
-    mention takes, the side and the Slack name, fresh from users.info. Apps, Slackbot, deactivated people, strangers and ids
-    Slack cannot find are left out. Writes no state."""
+    """--people: who wrote in the channel in the last WINDOW_DAYS days, with the member id a mention takes, the side and the
+    Slack name, fresh from users.info: our own workspace first, then the others, newest first within each. At most PEOPLE rows
+    and LOOKUPS lookups. Apps, Slackbot, deactivated people, strangers and ids Slack cannot find are left out, and so is
+    anyone Slack did not answer for, who is counted. Writes no state."""
     channel, tok = channel_id(), token()
     own = us(tok)
-    ids = channel_people(channel, tok, own)
+    ids = [user for user in channel_people(channel, tok, own) if user != SLACKBOT]
     people = People(tok, {}, own)
-    rows = []
-    for user in ids[:PEOPLE]:
-        profile = people.profile(user)
-        if user == SLACKBOT or unreachable(profile):
-            continue
-        side = people.side({'user': user})
-        rows.append(f'- {user} ({side}): {shown_name(people.known(user), user)}')
-    print(f'People who wrote in {channel} in the last {WINDOW_DAYS} days, newest first: {len(rows)}')
-    for row in rows:
-        print(row)
-    if len(ids) > PEOPLE:
-        print(f'Not listed: {len(ids) - PEOPLE} more, who wrote less recently.')
+    rows, unchecked = [], 0
+    for user in ids[:LOOKUPS]:
+        try:
+            profile = people.profile(user)
+            if not unreachable(profile, user):
+                rows.append((user, people.side({'user': user}), shown_name(people.known(user), user)))
+        except UNSURE:
+            unchecked += 1
+    rows.sort(key=lambda row: SIDE_ORDER.get(row[1], len(SIDE_ORDER)))
+    shown = rows[:PEOPLE]
+    same = [unicodedata.normalize('NFKC', name).casefold() for _, _, name in shown]
+    print(f'People who wrote in {channel} in the last {WINDOW_DAYS} days, inside first, then newest first: {len(shown)}')
+    for (user, side, name), key in zip(shown, same):
+        twins = same.count(key)
+        print(f'- {user} ({side}{f", {twins} people show this name" if twins > 1 else ""}): {name}')
+    if unchecked:
+        print(f'Not checked: {unchecked} {"person" if unchecked == 1 else "people"} (Slack did not answer for them).')
+    cut_off = len(rows) - len(shown) + max(0, len(ids) - LOOKUPS)
+    if cut_off:
+        print(f'Not listed: {cut_off} more who wrote, past the cut at {PEOPLE} people and {LOOKUPS} lookups.')
     print(PEOPLE_END)
 
 
@@ -1587,6 +1631,8 @@ def reply(ts, path, flags):
     to = None if given_to is None else member_ids(given_to.split(','))
     if given_to is not None and not to:
         sys.exit(TO_REFUSAL)
+    if to and re.search(r'^[ *_]*for[ *_]*:', text, re.I | re.M):
+        sys.exit('Not posted: the "For" line comes from --to=; take it out of the reply.')
     if not TIMESTAMP(ts):
         sys.exit("Not posted: the first argument is the thread's timestamp, as printed by --answers or --talk (like 1700000000.000100).")
     given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--attach=')), None)
@@ -1597,8 +1643,8 @@ def reply(ts, path, flags):
             sys.exit(f'Not posted: {one_line(given) or "(no file named)"}: {image}.')
     channel, name = channel_id(), state_name()
     posted = f'{text}\n{for_field(to)}' if to else text
-    code = post_code(['reply', channel, ts, posted, image['name'], image['sha256']]) if image else None
-    check_code(flags, code, 'reply')
+    code = post_code(['reply', channel, ts, posted] + ([image['name'], image['sha256']] if image else [])) if image or to else None
+    check_code(flags, code, 'reply', carries(image, to))
     try:
         tok = token()
     except SystemExit:
@@ -1633,14 +1679,18 @@ def reply(ts, path, flags):
         if links:
             print('Links in it: ' + ' '.join(links))
         if to:
-            seen = (set(channel_people(channel, tok, own)) | set(writers(top))) if tok else set()
+            seen = set(channel_people(channel, tok, own, top)) if tok else set()
             print('--- mentioned in it, each one is notified\n' + '\n'.join(mention_lines(to, notified, seen)))
         if image:
-            print('--- the image, in the thread after the reply\n' + '\n'.join(image_lines(image, given)) + f'\nPost code: {code}')
+            print('--- the image, in the thread after the reply\n' + '\n'.join(image_lines(image, given)))
+        if code:
+            print(f'Post code: {code}')
         print(f'\nDry run for {channel}, nothing posted. Add --post{" --code=" + code if code else ""} to post.')
         return
     file_id = upload(tok, image) if image else None  # before the text: a refused upload stops the run with nothing posted
     sent = call('chat.postMessage', tok, channel=channel, thread_ts=ts, text=posted, unfurl_links=False, unfurl_media=False)
+    for line in mentioned_lines(notified):
+        print(line)
     print(f'{target}\nReplied in the thread of {ts} ({sent["ts"]}).')
     if image:
         sys.stdout.flush()
@@ -2388,6 +2438,8 @@ def main():
     command = next((flag for flag in ORDER if flag in flags), None)
     if (('--json' in flags and command not in ('--list', '--answers', '--talk', '--thread'))
             or (any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'))):
+        sys.exit(__doc__)
+    if command == '--people' and any(flag != '--people' and not flag.startswith('--channel=') for flag in flags):
         sys.exit(__doc__)
     attaching = [flag for flag in flags if flag.startswith('--attach=')]
     coded = [flag for flag in flags if flag.startswith('--code=')]

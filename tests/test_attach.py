@@ -98,7 +98,7 @@ class AttachTestCase(SlackTestCase):
     def ready(self):
         self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1)]})
         self.slack.respond('auth.test', US)
-        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Tickets'}})
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'id': user, 'real_name': 'Tickets'}})
 
     def attach(self, path, *flags):
         return self.run_main('--reply', T1, self.note, f'--attach={path}', *flags)
@@ -874,7 +874,7 @@ class PostCodeTests(AttachTestCase):
 
     def test_the_post_code_covers_the_mention(self):
         self.slack.respond('auth.test', US)
-        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Ben Ours'}})
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'id': user, 'real_name': 'Ben Ours'}})
         self.slack.respond('conversations.history', {'ok': True, 'messages': []})
         path = self.save('shot.png', ImageBytes.png()[0])
 
