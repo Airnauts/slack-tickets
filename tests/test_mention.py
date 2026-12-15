@@ -913,6 +913,17 @@ class WroteHereTests(MentionTestCase):
         self.assertTrue(self.wrote())
         self.assertIn(f'- {KIM} (outside): Kim Guest', lines_of(self.run_main('--people').out))
 
+    def test_a_leave_newer_than_what_can_be_proved_of_their_writing_counts_even_when_someone_else_replied_later(self):
+        for why, thread in (('a replier', (said(at(5), ANN, 'Q'), said(at(6), KIM, 'A'), said(at(8), BEN, 'B'))),
+                            ('the author', (said(at(5), KIM, 'Q'), said(at(6), ANN, 'A'), said(at(8), BEN, 'B')))):
+            with self.subTest(why=why):
+                self.reset()
+                self.add(said(ASK, ANN, 'Which export formats?'))
+                self.add(*thread)
+                self.add(self.leave(at(7)))
+                self.assertFalse(self.wrote())
+                self.assertEqual(self.run_main('--people').out.count(KIM), 0)
+
     def test_someone_who_left_does_not_count_as_seen_for_a_reply_in_their_old_thread(self):
         self.reset()
         self.add(said(OLD, KIM, 'Which export formats?'))
@@ -1055,7 +1066,7 @@ class PersonNameTests(MentionTestCase):
         for why, (name, expected) in table.items():
             with self.subTest(why=why):
                 self.assertEqual(shown(name, BEN), expected)
-        self.assertEqual(len(shown('x' * 200, BEN)), self.tickets.FIELD_LENGTH + 3)
+        self.assertEqual(len(shown('x' * 200, BEN)), 63)
 
     def test_the_mention_line_the_people_row_and_the_mentioned_line_use_the_same_rule(self):
         name = 'Ben\uff1a Ours\uff08Boss\uff09\u3164'

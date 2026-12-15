@@ -130,6 +130,7 @@ NOT_SEEN = (f'Not seen here in the last {WINDOW_DAYS} days: Slack notifies a men
 NOT_CHECKED = 'Not checked without a token: who these member ids are. With a token the dry run and the post check each one.'
 TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
               'never Slackbot, a channel or a group.')
+NAME_LENGTH = 60  # characters of a Slack name in a line of the script's own
 PEOPLE = 50  # people --people lists
 LOOKUPS = 80  # users.info calls --people makes, at most
 SIDE_ORDER = {INSIDE: 0, OUTSIDE: 1, UNKNOWN: 2}  # the order of --people's rows, before newest first
@@ -990,7 +991,7 @@ def shown_name(name, user):
     without the invisible fillers and the marks that set off a field or a person (as in People.who(), and the comma and
     brackets), cut; the id when nothing is left or the name is not text."""
     name = unicodedata.normalize('NFKC', name) if isinstance(name, str) else ''
-    return cut(' '.join(re.sub(r'[|\[\]:;,()]', ' ', FILLERS.sub('', one_line(name))).split()) or user, FIELD_LENGTH)
+    return cut(' '.join(re.sub(r'[|\[\]:;,()]', ' ', FILLERS.sub('', one_line(name))).split()) or user, NAME_LENGTH)
 
 
 def problems(tickets):
@@ -1406,9 +1407,11 @@ def writers(message):
 def channel_people(channel, tok, own, thread=None):
     """Who wrote in the channel in the last WINDOW_DAYS days, newest first, by member id: each top-level message's author and
     the people its reply_users names, and those of thread (a message the caller adds, however old), from one read of the
-    channel and no other call. Someone whose last leave is newer than their last writing is left out, and so is this app's own user."""
+    channel and no other call. Someone whose last leave is newer than the newest top-level message they started or replied
+    under (a reply counts as made when its thread began, since Slack does not say when) is left out, and so is this app's own
+    user."""
     cutoff = time.time() - WINDOW_DAYS * 86400
-    found, left = {}, {}
+    found, proven, left = {}, {}, {}
     for message in history(channel, tok, f'{cutoff:.6f}') + ([thread] if thread else []):
         last = max(message['ts'], stamp(message.get('latest_reply')) or message['ts'], key=float)
         if message.get('subtype') in ('channel_leave', 'group_leave') and isinstance(message.get('user'), str):
@@ -1416,7 +1419,8 @@ def channel_people(channel, tok, own, thread=None):
         for user in writers(message):
             if user != own.get('user_id'):
                 found[user] = max(found.get(user, last), last, key=float)
-    return sorted((user for user in found if user not in left or float(left[user]) < float(found[user])), key=lambda user: -float(found[user]))
+                proven[user] = max(proven.get(user, message['ts']), message['ts'], key=float)
+    return sorted((user for user in found if float(left.get(user, 0)) < float(proven[user])), key=lambda user: -float(found[user]))
 
 
 def unreachable(profile, user):
