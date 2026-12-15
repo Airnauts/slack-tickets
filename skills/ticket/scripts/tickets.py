@@ -120,6 +120,7 @@ ROUTE_LINE = re.compile(r'(?:\*Tracked in:\*|Tracked in:) (' + ROUTE + ')').full
 MEMBER = r'[UW][A-Z0-9]{2,20}'  # the script's own rule for a person's member id; Slack calls ids opaque
 MEMBER_ID = re.compile(MEMBER).fullmatch
 MENTIONS = 3  # people one ticket or reply may mention
+MENTION = re.compile(r'<@(' + MEMBER + r')(?:\|[^<>]*)?>').findall
 SLACKBOT = 'USLACKBOT'  # a member id by its shape, and no person
 NOT_SEEN = (f'Not seen here in the last {WINDOW_DAYS} days: Slack notifies a mentioned person only when they are a member of '
             "this channel, and the app cannot read the channel's members.")
@@ -1397,7 +1398,7 @@ def mentioned(tok, ids, own, where=''):
         try:
             profile = people.profile(user)
         except UNSURE as stop:
-            sys.exit(f'Not posted: {where}who {user} is could not be checked ({reason(stop)}).')
+            sys.exit(f'Not posted: {where}{user}: this person could not be checked ({reason(stop)}).')
         why = ('Slack cannot find this person' if not isinstance(profile, dict) or not profile
                else 'this person is deactivated' if profile.get('deleted')
                else 'this is an app, not a person' if profile.get('is_bot')
@@ -1482,7 +1483,7 @@ def list_lines():
     read = f', read from {datetime.datetime.fromtimestamp(float(since)).strftime("%b %d")} on' if since else ''
     named = f', state {found["name"]}' if found['name'] else ''
     lines = [f'Channel {found["channel"]}{named}: {len(found["open"])} open{read}. Open tickets, oldest first:']
-    return (lines + [ticket_line(t, found['state']['seen']) for t in found['open']]
+    return (lines + [ticket_line(t, found['state']['seen'], found['state']['names']) for t in found['open']]
             + lookalikes(found['messages']) + conversation(found['messages']))
 
 
@@ -1495,6 +1496,20 @@ def ticket_fields(t):
     return lines[0].strip('* ').removeprefix('Q:').strip(), level, by
 
 
+def addressed(t):
+    """The member ids that a ticket's "For" field mentions, in order, once each, at most MENTIONS; [] when it has none. Read
+    from the raw text: a name given beside an id is the poster's text and is not read. Slack text all the same: a ticket
+    posted from a person's account can name anyone."""
+    lines = clean(t.get('text') or '').lstrip().split('\n')
+    part = next((part for part in fields(lines[1:]) if part.startswith('For:')), '')
+    return list(dict.fromkeys(MENTION(part)))[:MENTIONS]
+
+
+def to_json(pairs):
+    """The people a ticket is for, as (id, name) pairs: the name cut as a poster's is, None when not known."""
+    return [{'user_id': user, 'name': None if name is None else cut(name, FIELD_LENGTH)} for user, name in pairs]
+
+
 def short_level(level):
     return cut(re.sub(r':[a-z_]+:', '', level).strip() or level, FIELD_LENGTH)
 
@@ -1504,8 +1519,8 @@ def news(t, seen):
     return bool(repliers(t)) and float(t.get('latest_reply', '0')) > float(seen.get(t['ts'], '0'))
 
 
-def ticket_line(t, seen):
-    """The --list line of one open ticket."""
+def ticket_line(t, seen, names):
+    """The --list line of one open ticket; names are the remembered ones, and a person it is for shows by id without one."""
     question, level, by = ticket_fields(t)
     level = short_level('?' if level is None else level)
     by = cut(by or '', FIELD_LENGTH)
@@ -1516,7 +1531,9 @@ def ticket_line(t, seen):
     fresh = (', others replied' if others else ', no reply yet') + (', NEW since the last check' if news(t, seen) else '')
     question = cut(question, QUESTION_LENGTH)
     person = '' if t.get('bot_id') else "; posted from a person's account"
-    return f'- {question} [{level}; {day}{" by " + by if by else ""}{person}; thread {thread}{fresh}; ts {t["ts"]}]'
+    mentions = ', '.join(shown_name(names.get(user), user) for user in addressed(t))
+    return (f'- {question} [{level}; {day}{" by " + by if by else ""}{person}{"; for " + mentions if mentions else ""}; '
+            f'thread {thread}{fresh}; ts {t["ts"]}]')
 
 
 def ticket_at(ts, tok, channel):
@@ -1930,12 +1947,13 @@ def answers_data(flags, json_form=False):
         if not fetched and ticket.get('reply_count'):  # shown for its hints alone: its thread is read once, for the route
             thread = replies(channel, tok, ticket['ts'])[1:]
         lines = people.plain(ticket['text']).split('\n')
+        to = [(user, people.names.get(user)) for user in addressed(ticket)]
         poster = None if ticket.get('bot_id') else people.name(ticket.get('user'))
         said = [(reply, people.plain(reply.get('text')), people.known(reply.get('user'))) for reply in fresh]
         noted = [(m, cut(one_line(people.plain(m.get('text'), look_up=False)), HINT_LENGTH), people.known(m.get('user')))
                  for m in new_hints]
         shown.append({'ticket': ticket, 'closed': closed, 'lines': lines, 'poster': poster, 'replies': said, 'hints': noted,
-                      'route': route_of(ticket, thread)})
+                      'route': route_of(ticket, thread), 'to': to})
         if not peek and not show_all:
             seen[ticket['ts']] = latest
             if new_hints:
@@ -1960,8 +1978,9 @@ def answers_prose(found):
         urgency = cut(next((part for part in parts if part.startswith('Urgency:')), ''), FIELD_LENGTH)
         by = next((' by ' + cut(part[len('Asked by:'):].strip(), FIELD_LENGTH) for part in parts if part.startswith('Asked by:')), '')
         route = f' | route {item["route"]}' if item['route'] else ''
+        mention = f' | for {", ".join(shown_name(name, user) for user, name in item["to"])}' if item['to'] else ''
         poster = '' if item['poster'] is None else f" | posted from a person's account ({item['poster']})"
-        print(f'[{"closed" if item["closed"] else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{route}{poster}')
+        print(f'[{"closed" if item["closed"] else "open"}] {question}\n  {urgency} | asked {when(ticket["ts"])}{by} | ts {ticket["ts"]}{route}{mention}{poster}')
         for reply, body, author in item['replies']:
             body = body.replace('\n', '\n      ')
             files = f' [{len(reply["files"])} file(s) attached]' if reply.get('files') else ''
@@ -2085,13 +2104,13 @@ def message_json(message, people, text, name):
             'files': names, 'files_not_listed': left}
 
 
-def ticket_json(t, posted_by, seen, closed, link):
-    """One ticket, read as --list reads it."""
+def ticket_json(t, posted_by, seen, closed, link, to):
+    """One ticket, read as --list reads it; to is who its For field names, as (id, name) pairs."""
     question, level, by = ticket_fields(t)
     return {'ts': stamp(t['ts']), 'permalink': link, 'closed': closed, 'question': cut(question, QUESTION_LENGTH),
             'urgency': None if level is None else short_level(level), 'asked_by': None if by is None else cut(by, FIELD_LENGTH),
             'posted_by': posted_by, 'reply_count': int(thread_size(t, 0)), 'latest_reply': stamp(t.get('latest_reply')),
-            'others_replied': bool(repliers(t)), 'news': news(t, seen)}
+            'others_replied': bool(repliers(t)), 'news': news(t, seen), 'to': to_json(to)}
 
 
 def sided_json(item, people):
@@ -2104,7 +2123,8 @@ def list_json(found):
     return {'channel': found['channel'], 'state': found['name'] or None, 'read_from': stamp(found['since']),
             'open': len(found['open']),
             'tickets': [ticket_json(t, poster_json(t, people, look_up=False), found['state']['seen'], False,
-                                    permalink(people.own, found['channel'], t['ts'])) for t in found['open']],
+                                    permalink(people.own, found['channel'], t['ts']),
+                                    [(user, people.names.get(user)) for user in addressed(t)]) for t in found['open']],
             'lookalikes': lookalike_count(found['messages']), 'conversation': conversation_count(found['messages'])}
 
 
@@ -2113,7 +2133,7 @@ def answers_json(found):
     return {'channel': found['channel'], 'state': found['name'] or None, 'all': found['all'], 'peek': found['peek'],
             'read_from': stamp(found['since']), 'open': found['open'],
             'tickets': [dict(ticket_json(item['ticket'], item['posted_by'], found['before'], item['closed'],
-                                         permalink(people.own, found['channel'], item['ticket']['ts'])),
+                                         permalink(people.own, found['channel'], item['ticket']['ts']), item['to']),
                              route=item['route'], replies=[message_json(r, people, body, author) for r, body, author in item['replies']],
                              hints=[message_json(m, people, text, author) for m, text, author in item['hints']])
                         for item in found['shown']],
@@ -2136,7 +2156,9 @@ def talk_json(found):
 def thread_json(found):
     people = found['people']
     return {'channel': found['channel'], 'ts': found['ts'], 'permalink': permalink(people.own, found['channel'], found['ts']),
-            'is_ticket': is_ticket(found['top']), 'route': found['route'], 'reply_count': int(thread_size(found['top'], len(found['later']))),
+            'is_ticket': is_ticket(found['top']), 'route': found['route'],
+            'to': to_json([(user, people.names.get(user)) for user in addressed(found['top'])] if is_ticket(found['top']) else []),
+            'reply_count': int(thread_size(found['top'], len(found['later']))),
             'messages': [sided_json(item, people) for item in found['entries']],
             'earlier_not_shown': len(found['later']) - len(found['listed']), 'long_thread': bool(found['more'])}
 

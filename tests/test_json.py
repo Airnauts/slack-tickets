@@ -21,8 +21,9 @@ from test_list_answers import ANN, APP, BEN, BOT, CLOSED_BY_US, STRANGERS, T1, T
 NULL = type(None)
 S, I, B, OS, OB = str, int, bool, (str, NULL), (bool, NULL)
 POSTER = {'user_id': OS, 'bot_id': OS, 'name': OS, 'app': B, 'this_app': OB}
+TO = {'user_id': S, 'name': OS}
 TICKET = {'ts': OS, 'permalink': OS, 'closed': B, 'question': S, 'urgency': OS, 'asked_by': OS, 'posted_by': POSTER,
-          'reply_count': I, 'latest_reply': OS, 'others_replied': B, 'news': B}
+          'reply_count': I, 'latest_reply': OS, 'others_replied': B, 'news': B, 'to': [TO]}
 MESSAGE = {'ts': OS, 'user_id': OS, 'bot_id': OS, 'name': OS, 'this_app': OB, 'text': S, 'files': [S], 'files_not_listed': I}
 SIDED = dict(MESSAGE, side=S, through_app=B)
 HEAD = {'version': I, 'command': S, 'channel': S}
@@ -34,12 +35,14 @@ SCHEMA = {
                  'may_answer_ticket': OS, 'first': SIDED, 'replies': [SIDED], 'earlier_not_shown': I, 'new_not_shown': I,
                  'long_thread': B, 'new_read': I}], older_not_shown=I, not_read_yet=I, last_word_outside_or_unknown=I,
                  still_waiting=I, left_window=I, left_window_ts=[S]),
-    'thread': dict(HEAD, ts=S, permalink=OS, is_ticket=B, route=OS, reply_count=I, messages=[SIDED], earlier_not_shown=I, long_thread=B),
+    'thread': dict(HEAD, ts=S, permalink=OS, is_ticket=B, route=OS, to=[TO], reply_count=I, messages=[SIDED], earlier_not_shown=I,
+                   long_thread=B),
     'error': {'version': I, 'command': S, 'error': S},
 }
 SIDES = {'this app', 'inside', 'outside', 'unknown'}
 WORKSPACE = 'https://acme.slack.com/'
 LINK = 'https://acme.slack.com/archives/C0000000000/p{}'
+FOR_TOP = top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>')
 
 
 def r(number):
@@ -928,6 +931,52 @@ class ThreadJsonTests(JsonTestCase):
         for argv in (('--talk', '--json'), ('--talk', '--json', '--state=w'), ('--thread', ASK, '--json')):
             with self.subTest(argv=argv):
                 self.assertEqual(json.loads(self.run_main(*argv).out)['version'], 1)
+
+
+class ToJsonTests(JsonTestCase):
+    """"to": the people a ticket's For field mentions, read from its text, in every form that shows a ticket."""
+
+    def test_to_in_every_form(self):
+        self.add(ticket(T1, FOR_TOP), said(r(2), BEN, 'Yes.'))
+        self.add(ticket(T3, top('Next?')))
+        listed = self.document('--list', '--json')
+        self.matches(listed, 'list', 'doc.tickets[].to')
+        self.assertEqual([t['to'] for t in listed['tickets']], [[{'user_id': BEN, 'name': None}], []])
+        self.assertEqual(self.slack.methods(), ['conversations.history'])
+        answers = self.answers_doc('--all', '--peek')
+        self.matches(answers, 'answers', 'doc.tickets[].to')
+        self.assertEqual([t['to'] for t in answers['tickets']], [[{'user_id': BEN, 'name': 'Ben Ours'}], []])
+        self.write_json(STATE, {'names': {BEN: 'Ben Ours'}})
+        self.assertEqual(self.document('--list', '--json')['tickets'][0]['to'], [{'user_id': BEN, 'name': 'Ben Ours'}])
+        thread = self.document('--thread', T1, '--json')
+        self.matches(thread, 'thread', 'doc.to')
+        self.assertEqual(thread['to'], [{'user_id': BEN, 'name': 'Ben Ours'}])
+        self.assertEqual(self.document('--thread', T3, '--json')['to'], [])
+
+    def test_a_thread_names_a_person_only_when_it_already_knows_the_name(self):
+        self.add(ticket(T1, FOR_TOP), {'ts': r(1), 'user': BOT, 'text': '*Details*\nWhy.'})
+        self.assertEqual(self.document('--thread', T1, '--json')['to'], [{'user_id': BEN, 'name': None}])
+        self.assertNotIn(BEN, [call['user'] for call in self.slack.made('users.info')])
+
+    def test_a_thread_that_is_not_a_ticket_has_no_people_to_name(self):
+        self.add(said(ASK, ANN, 'Which?\n*For:* <@U0000000003>'), said(at(1), BEN, 'XLSX.'))
+        self.assertEqual(self.document('--thread', ASK, '--json')['to'], [])
+
+    def test_to_has_at_most_three_people_once_each_and_never_a_label(self):
+        text = FOR_TOP.replace('<@U0000000003>', '<@U0000000003|The Boss> <@U0000000002> <@U0000000003> <@U0000000004> <@U0000000005>')
+        self.add(ticket(T1, text, user=ANN, bot_id=None), said(r(2), ANN, 'Yes.'))
+        doc = self.answers_doc('--all', '--peek')
+        self.assertEqual([item['user_id'] for item in doc['tickets'][0]['to']], [BEN, ANN, KIM])
+        self.assertNotIn('The Boss', json.dumps(doc))
+
+    def test_a_hostile_name_in_to_is_clean_and_cut(self):
+        junk = ''.join(HIDDEN)
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': f'Ben{junk} ' + 'x' * 200, 'team_id': OWN['team_id']}})
+        self.add(ticket(T1, FOR_TOP), said(r(2), ANN, 'Yes.'))
+        name = self.answers_doc('--all', '--peek')['tickets'][0]['to'][0]['name']
+        self.assertEqual(len(name), 83)
+        for char in HIDDEN:
+            self.assertNotIn(char, name)
 
 
 SECTIONS = {'list': '--list --json', 'answers': '--answers --json', 'talk': '--talk --json', 'thread': '--thread <ts> --json',

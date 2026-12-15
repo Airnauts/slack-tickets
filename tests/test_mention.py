@@ -7,8 +7,8 @@ import unittest
 
 from helpers import CHANNEL, OTHER_CHANNEL, PLEASE, run_cli
 from test_attach import ImageBytes
-from test_conversation import ASK, EVE, HIDDEN, KIM, OLD, OURS, PROFILES, THEIRS, ConversationTestCase, at, ours
-from test_list_answers import ANN, BEN, BOT, LABEL_REFUSAL, OLD_TOP, T1, lines_of, said, ticket, top
+from test_conversation import ASK, EVE, HIDDEN, KIM, OLD, OURS, PROFILES, STATE, THEIRS, ConversationTestCase, at, ours
+from test_list_answers import ANN, BEN, BOT, LABEL_REFUSAL, OLD_TOP, T1, T2, lines_of, said, ticket, top
 from test_setup import NO_TOKEN
 
 FOR_TOP = top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>')
@@ -227,7 +227,7 @@ class RefusalTests(MentionTestCase):
             ('this app itself', [BOT], self.profile, f'{BOT}: that is this app itself, not a person'),
             ('a stranger', [BEN], a_stranger, f'{BEN}: {STRANGER}'),
             ('a lookup that failed', ['U0000000005'], self.rate_limited,
-             'who U0000000005 is could not be checked (users.info: ratelimited)'),
+             'U0000000005: this person could not be checked (users.info: ratelimited)'),
         ]
         for why, to, answer, message in table:
             for flags in ((), ('--post',)):
@@ -370,6 +370,19 @@ class ReplyMentionTests(MentionTestCase):
                 self.assertEqual((result.code, result.out), (f'Not posted: {BEN}: this person is deactivated.', ''))
                 self.assert_nothing_went_out()
 
+    def test_a_lookup_that_cannot_be_made_is_refused_in_the_words_of_the_others(self):
+        def answer(user, **payload):
+            if user == 'U0000000005':
+                raise SystemExit('users.info: ratelimited')
+            return {'ok': True, 'user': PROFILES[user]}
+        self.slack.respond('users.info', answer)
+        for flags in ((), ('--post',)):
+            with self.subTest(flags=flags):
+                result = self.reply('--to=U0000000005', *flags)
+                self.assertEqual((result.code, result.out),
+                                 ('Not posted: U0000000005: this person could not be checked (users.info: ratelimited).', ''))
+                self.assert_nothing_went_out()
+
     def test_a_person_who_fails_the_check_uploads_and_posts_nothing_with_an_image_either(self):
         path = os.path.join(self.tmp, 'shot.png')
         with open(path, 'wb') as out:
@@ -508,6 +521,113 @@ class PeopleTests(MentionTestCase):
                 result = self.run_main(*argv)
                 self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
                 self.assertEqual(self.slack.calls, [])
+
+
+class ReadingTests(MentionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.reset()
+
+    def remember(self, names):
+        self.write_json(STATE, {'names': names})
+
+    def listed(self):
+        result = self.run_main('--list')
+        self.assertIsNone(result.code)
+        return lines_of(result.out)
+
+    def answered(self, *flags):
+        result = self.run_main('--answers', '--all', '--peek', *flags)
+        self.assertIsNone(result.code)
+        return lines_of(result.out)
+
+    def test_addressed_reads_the_ids_of_the_for_field_only(self):
+        table = {
+            'one person': (FOR_TOP, [BEN]),
+            'a label beside the id': (FOR_TOP.replace('<@U0000000003>', '<@U0000000003|The Boss>'), [BEN]),
+            'three people in order': (top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>, <@U0000000002>, <@U0000000004>'),
+                                      [BEN, ANN, KIM]),
+            'a fourth is left out': (top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003> <@U0000000002> '
+                                                   '<@U0000000004> <@U0000000005>'), [BEN, ANN, KIM]),
+            'each once': (top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003> <@U0000000003|Ben> <@U0000000002>'), [BEN, ANN]),
+            'a field of its own line': (top() + '\nFor: <@U0000000003>', [BEN]),
+            'plain words': (top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* Ben'), []),
+            'a channel mention': (top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <!channel>'), []),
+            'a mention in another field': (top().replace('Why it matters.', 'Ask <@U0000000003>.'), []),
+            'a mention in the question': (top('Is <@U0000000003> there?'), []),
+            'a label that is not an id': (FOR_TOP.replace('<@U0000000003>', '<@Ben>'), []),
+            'the old format': (OLD_TOP.format(question='Which?'), []),
+            'no field': (top(), []),
+        }
+        for why, (text, expected) in table.items():
+            with self.subTest(why=why):
+                self.assertEqual(self.tickets.addressed(ticket(T1, text)), expected)
+
+    def test_the_list_says_who_a_ticket_is_for_and_makes_no_new_call(self):
+        self.add(ticket(T1, FOR_TOP))
+        self.remember({BEN: 'Ben Ours'})
+        line = self.listed()[1]
+        self.assertTrue(line.endswith(f' by Jo Tester; for Ben Ours; thread 0, no reply yet; ts {T1}]'), line)
+        self.assertEqual(self.methods(), ['conversations.history'])
+
+    def test_the_list_shows_the_id_while_the_name_is_not_remembered(self):
+        self.add(ticket(T1, FOR_TOP.replace('<@U0000000003>', '<@U0000000003|The Boss>, <@U0000000002>')))
+        line = self.listed()[1]
+        self.assertIn('; for U0000000003, U0000000002; thread 0', line)
+        self.assertNotIn('The Boss', line)
+        self.assertEqual(self.methods(), ['conversations.history'])
+
+    def test_a_ticket_without_a_for_field_is_listed_as_before(self):
+        self.add(ticket(T1))
+        self.add(ticket(T2, OLD_TOP.format(question='Which?')))
+        for line in self.listed()[1:3]:
+            self.assertNotIn('; for', line)
+            self.assertRegex(line, r'; thread 0, no reply yet; ts \d{10}\.\d{6}\]$')
+
+    def test_answers_shows_who_a_ticket_is_for_after_the_route(self):
+        self.add(ticket(T1, FOR_TOP), {'ts': at(1), 'user': BOT, 'text': '*Details*\nWhy.\n*Tracked in:* app#12'}, said(at(2), ANN, 'Fine.'))
+        lines = self.answered()
+        self.assertEqual(lines[0], '[open] Q: Can we ship on Friday?')
+        self.assertTrue(lines[1].endswith(f' | ts {T1} | route app#12 | for Ben Ours'), lines[1])
+        self.assertEqual('\n'.join(lines).count('Ben Ours'), 1)
+        self.assertEqual([call['user'] for call in self.made('users.info')], [BEN, ANN])
+
+    def test_answers_without_a_route_or_a_for_field_prints_as_before(self):
+        self.add(ticket(T1, FOR_TOP), said(at(1), ANN, 'Fine.'))
+        self.add(ticket(T2, top('Next?')), said(at(3), ANN, 'Fine.'))
+        first, second = [line for line in self.answered() if ' | ts ' in line]
+        self.assertTrue(first.endswith(f' | ts {T1} | for Ben Ours'), first)
+        self.assertTrue(second.endswith(f' | ts {T2}'), second)
+
+    def test_the_for_field_comes_before_the_poster_mark(self):
+        self.add(ticket(T1, FOR_TOP, user=ANN, bot_id=None), said(at(1), ANN, 'Fine.'))
+        line = self.answered()[1]
+        self.assertTrue(line.endswith(f" | ts {T1} | for Ben Ours | posted from a person's account (Ann Client)"), line)
+
+    def test_a_hand_written_field_is_read_but_never_trusted(self):
+        junk = ''.join(HIDDEN)
+        text = (f'*Q: Who?*\n*Asked by:* Ann \u00b7 *For:* <@U0000000003|The{junk}Boss> <@U0000000002> <@U0000000003> '
+                '<@U0000000004> <@U0000000005>')
+        self.add(ticket(T1, text, user=ANN, bot_id=None), said(at(1), ANN, 'Fine.'))
+        out = '\n'.join(self.answered())
+        self.assertIn('| for Ben Ours, Ann Client, Kim Guest', out)
+        self.assertNotIn('Boss', out)
+        for char in HIDDEN:
+            self.assertNotIn(char, out)
+        self.assertEqual(self.made('users.info')[0]['user'], BEN)
+
+    def test_a_mention_of_everyone_is_no_person(self):
+        self.add(ticket(T1, top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <!channel> <!subteam^S0123ABCD>')), said(at(1), ANN, 'Fine.'))
+        self.assertNotIn(' | for', self.answered()[1])
+        self.assertNotIn('; for', self.listed()[1])
+
+    def test_the_thread_prints_the_mention_once_through_the_text(self):
+        self.add(ticket(T1, FOR_TOP), said(at(1), ANN, 'Fine.'))
+        self.remember({BEN: 'Ben Ours'})
+        out = self.run_main('--thread', T1).out
+        self.assertEqual(out.count('*For:* @Ben Ours'), 1)
+        self.assertNotIn('; for', out)
+        self.assertNotIn('| for', out)
 
 
 class MainTests(MentionTestCase):
