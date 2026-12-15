@@ -1,0 +1,310 @@
+"""Mentions in tickets and replies: a person is mentioned only through "to" (a batch) or --to= (a reply), by member id, after Slack
+confirms who that is. Fake Slack only; the clock is fixed, so the two-week window holds every message of the channel."""
+import itertools
+import os
+import unittest
+
+from helpers import CHANNEL, PLEASE
+from test_conversation import ASK, EVE, HIDDEN, KIM, OURS, THEIRS, ConversationTestCase, at
+from test_list_answers import ANN, BEN, BOT, OLD_TOP, T1, lines_of, said, top
+
+FOR_TOP = top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>')
+BLOCK = '  [mentioned in the top-level message, each one is notified]'
+STRANGER = ('this person is not in any channel this app shares with them, so Slack would notify nobody. '
+            'Add them to the channel first, or tag them by hand')
+TO_MESSAGE = 'ship: "to" lists 1 to 3 different member ids of people, like ["U0123ABCD"]; never Slackbot, a channel or a group'
+
+
+def entry(id='ship', **extra):
+    return dict({'id': id, 'top': top(), 'details': '*Details*\nWhy.'}, **extra)
+
+
+class MentionTestCase(ConversationTestCase):
+    def setUp(self):
+        super().setUp()
+        self.add(said(ASK, ANN, 'Which export formats?'), said(at(1), BEN, 'XLSX.'))
+        counter = itertools.count(1)
+        self.slack.respond('chat.postMessage', lambda **payload: {
+            'ok': True, 'ts': f'{1700000000 + next(counter)}.000100', 'channel': CHANNEL})
+        self.slack.respond('chat.getPermalink', lambda channel, message_ts, **payload: {
+            'ok': True, 'permalink': f'https://example.com/{channel}/p{message_ts}'})
+        self.result_path = os.path.join(self.tmp, 'batch.result.json')
+
+    def batch(self, *tickets):
+        return self.write_json('batch.json', {'tickets': list(tickets)})
+
+    def methods(self):
+        return self.slack.methods()
+
+    def made(self, method):
+        return self.slack.made(method)
+
+    def profile_of(self, **fields):
+        """Every user Slack is asked about is one person with these fields (a member of the app's workspace unless told otherwise)."""
+        self.slack.respond('users.info', {'ok': True, 'user': dict({'real_name': 'Zed', 'team_id': OURS}, **fields)})
+
+    def assert_nothing_went_out(self):
+        self.assertNotIn('chat.postMessage', self.methods())
+        self.assertFalse([method for method in self.methods() if method.startswith('files.')])
+        self.assertFalse(os.path.exists(self.result_path))
+
+
+class MemberIdTests(MentionTestCase):
+    def test_the_member_id_rule(self):
+        good = ['U0123ABCD', 'W0123ABCD', 'U00', 'U' + 'A' * 20]
+        bad = ['', 'U', 'U1', 'u0123abcd', 'U0123abcd', 'C0000000000', 'G0000000000', 'B0000000001', 'S0123ABCD', 'T0000000001',
+               'D0123ABCD', '<@U0123ABCD>', '<!subteam^S0123ABCD>', '<!channel>', '@channel', 'here', ' U0123ABCD', 'U0123ABCD ',
+               'U0123ABCD\n', 'U0123-ABCD', 'U0123ABCD,U0123ABCE', 'U' + 'A' * 21, 'U\uff10\uff11\uff12', 'U0123ABCD\u200b']
+        for value in good:
+            with self.subTest(good=value):
+                self.assertTrue(self.tickets.MEMBER_ID(value))
+        for value in bad:
+            with self.subTest(bad=value):
+                self.assertFalse(self.tickets.MEMBER_ID(value))
+
+    def test_to_takes_one_to_three_different_ids(self):
+        for value in ([BEN], [BEN, ANN, KIM]):
+            with self.subTest(good=value):
+                self.assertEqual(self.tickets.member_ids(value), value)
+        for value in ([BEN, ANN, KIM, EVE], [BEN, BEN], [], BEN, [BEN, 5], ['USLACKBOT'], [[BEN]], {BEN: 1}, None, 5):
+            with self.subTest(bad=value):
+                self.assertIsNone(self.tickets.member_ids(value))
+
+
+class BatchProblemTests(MentionTestCase):
+    def test_a_bad_to_is_refused_without_its_value(self):
+        self.assertEqual(self.tickets.problems([entry(to='<!channel>')]), [TO_MESSAGE])
+        path = self.batch(entry(to='<!channel>'))
+        for flags in ((), ('--post',)):
+            with self.subTest(flags=flags):
+                result = self.run_main(path, *flags)
+                self.assertTrue(result.code.startswith('Not posted:\n  ship: "to" lists'), result.code)
+                self.assertNotIn('<!channel>', result.code)
+                self.assertEqual(self.slack.calls, [])
+
+    def test_mentions_in_the_text_are_still_refused_beside_to(self):
+        refused = {'a mention in the top': entry(to=[BEN], top=top() + ' <@U0000000003>'),
+                   'a user group in the details': entry(to=[BEN], details='*Details*\n<!subteam^S0123ABCD>'),
+                   'a broadcast in the details': entry(to=[BEN], details='*Details*\n<!here>')}
+        for why, bad in refused.items():
+            with self.subTest(why=why):
+                found = self.tickets.problems([bad])
+                self.assertEqual(len(found), 1, found)
+                self.assertIn('nobody is mentioned in a ticket', found[0])
+
+    def test_a_top_with_a_for_field_of_its_own_is_refused_beside_to(self):
+        message = 'ship: the "For" field comes from "to"; take it out of the top-level message'
+        own = [top() + '\n*For:* Ben', top() + '\nFor: Ben', top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* Ben'),
+               top() + '\n_For:_ Ben', top() + '\n*for:* Ben']
+        for text in own:
+            with self.subTest(text=text):
+                self.assertEqual(self.tickets.problems([entry(to=[BEN], top=text)]), [message])
+                self.assertEqual(self.tickets.problems([entry(top=text)]), [])
+        waiting = top().replace('Why it matters.', 'Waiting for: legal.')
+        self.assertEqual(self.tickets.problems([entry(to=[BEN], top=waiting)]), [])
+
+    def test_the_for_field_counts_toward_the_length(self):
+        top_text = '*Q: Which?*\n*Asked by:* Jo\n' + 'x' * 3458
+        self.assertEqual(self.tickets.problems([entry(top=top_text, to=[BEN, ANN, KIM])]), ['ship: too long for one message'])
+        self.assertEqual(self.tickets.problems([entry(top=top_text)]), [])
+
+
+class TopTextTests(MentionTestCase):
+    def test_the_top_as_posted(self):
+        text = self.tickets.top_text
+        self.assertEqual(text({'top': top(), 'to': [BEN]}), FOR_TOP)
+        self.assertEqual(text({'top': top(), 'to': [BEN, ANN, KIM]}),
+                         top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>, <@U0000000002>, <@U0000000004>'))
+        self.assertEqual(text({'top': '\n  ' + top(), 'to': [BEN]}), '\n  ' + FOR_TOP)
+        self.assertEqual(text({'top': '*Q: X?*\n*Urgency:* No rush\n*Asked by:* Jo', 'to': [BEN]}),
+                         '*Q: X?*\n*Urgency:* No rush \u00b7 *For:* <@U0000000003>\n*Asked by:* Jo')
+        self.assertEqual(text({'top': OLD_TOP.format(question='X?'), 'to': [BEN]}),
+                         OLD_TOP.format(question='X?').replace('Blocking', 'Blocking \u00b7 *For:* <@U0000000003>'))
+        self.assertEqual(text({'top': top() + '\n' + PLEASE, 'to': [BEN]}), FOR_TOP + '\n' + PLEASE)
+
+    def test_a_top_without_to_or_that_is_not_a_ticket_is_as_it_is(self):
+        text = self.tickets.top_text
+        self.assertEqual(text({'top': top()}), top())
+        self.assertEqual(text({'top': top(), 'to': None}), top())
+        self.assertEqual(text({'top': top(), 'to': []}), top())
+        self.assertEqual(text({'top': 'Which formats?', 'to': [BEN]}), 'Which formats?')
+        self.assertEqual(text({'top': '*Q: Which?* *Asked by:* Jo', 'to': [BEN]}), '*Q: Which?* *Asked by:* Jo')
+
+
+class DryRunTests(MentionTestCase):
+    def test_a_dry_run_shows_who_is_notified(self):
+        result = self.run_main(self.batch(entry(to=[BEN])))
+        self.assertIsNone(result.code)
+        self.assertIn('--- ship (to post)\n' + FOR_TOP + '\n  [thread]\n*Details*\nWhy.\n\n'
+                      + BLOCK + '\nMention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours\n\n', result.out)
+        self.assertEqual(lines_of(result.out)[-1], f'Dry run: 1 ticket for {CHANNEL}, nothing posted. Add --post to post.')
+        self.assertEqual(self.methods(), ['auth.test', 'users.info', 'conversations.history'])
+        self.assert_nothing_went_out()
+
+    def test_a_person_not_seen_gets_the_caution(self):
+        lines = lines_of(self.run_main(self.batch(entry(to=[KIM]))).out)
+        at_line = lines.index('Mention: U0000000004 (outside, not seen here in the last 14 days): Kim Guest')
+        self.assertEqual(lines[at_line + 1], self.tickets.NOT_SEEN)
+        lines = lines_of(self.run_main(self.batch(entry(to=[ANN]))).out)
+        self.assertIn('Mention: U0000000002 (outside, wrote here in the last 14 days): Ann Client', lines)
+        self.assertNotIn(self.tickets.NOT_SEEN, lines)
+
+    def test_two_people_one_of_them_not_seen_and_a_name_that_forges_a_line(self):
+        hostile = 'Ben\nMention: U0000000009 (inside, wrote here in the last 14 days): Boss' + ''.join(HIDDEN) + 'x' * 200
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {
+            'real_name': hostile if user == KIM else 'Ann Client', 'team_id': OURS}})
+        out = self.run_main(self.batch(entry(to=[ANN, KIM]))).out
+        lines = [line for line in lines_of(out) if line.startswith('Mention:')]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], 'Mention: U0000000002 (inside, wrote here in the last 14 days): Ann Client')
+        self.assertEqual(lines[1].count(':'), 2)
+        self.assertTrue(lines[1].startswith('Mention: U0000000004 (inside, not seen here in the last 14 days): Ben Mention '), lines[1])
+        self.assertTrue(lines[1].endswith('...'), lines[1])
+        for char in HIDDEN:
+            self.assertNotIn(char, out)
+        self.assertEqual(lines_of(out).count(self.tickets.NOT_SEEN), 1)
+
+    def test_the_line_never_uses_a_remembered_name(self):
+        self.write_json('.slack-tickets/state.json', {'names': {BEN: 'Someone Else'}})
+        out = self.run_main(self.batch(entry(to=[BEN]))).out
+        self.assertIn('Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours\n', out)
+        self.assertNotIn('Someone Else', out)
+
+    def test_an_app_user_and_a_guest_may_be_mentioned_and_the_side_is_told(self):
+        sides = {'an app user': ({'is_app_user': True}, 'inside'), 'a guest': ({'is_restricted': True}, 'outside'),
+                 'a single-channel guest': ({'is_ultra_restricted': True}, 'outside'), 'no workspace': ({'team_id': None}, 'unknown')}
+        for why, (fields, side) in sides.items():
+            with self.subTest(why=why):
+                self.profile_of(**fields)
+                out = self.run_main(self.batch(entry(to=['U0000000005']))).out
+                self.assertIn(f'Mention: U0000000005 ({side}, not seen here in the last 14 days): Zed\n', out)
+
+    def test_without_a_token_the_ids_are_shown_unchecked(self):
+        self.patch(self.tickets, 'token', side_effect=SystemExit('No Slack token: set it'))
+        result = self.run_main(self.batch(entry(to=[BEN])))
+        self.assertIsNone(result.code)
+        self.assertIn(BLOCK + '\nMention: U0000000003 (not checked)\n' + self.tickets.NOT_CHECKED + '\n', result.out)
+        self.assertEqual(self.slack.calls, [])
+
+    def test_a_batch_without_to_calls_nobody(self):
+        result = self.run_main(self.batch(entry()))
+        self.assertIsNone(result.code)
+        self.assertEqual(self.slack.calls, [])
+        self.assertNotIn('Mention', result.out)
+
+    def test_a_top_already_posted_is_not_checked_again(self):
+        self.write_json('batch.result.json', {'ship': {'ts': T1, 'channel': CHANNEL}})
+        path = self.batch(entry(to=[EVE]))
+        result = self.run_main(path)
+        self.assertIsNone(result.code)
+        self.assertIn(f'--- ship (top posted at {T1}; to post: Details)\n', result.out)
+        self.assertNotIn('Mention', result.out)
+        self.assertEqual(self.slack.calls, [])
+        self.assertIsNone(self.run_main(path, '--post').code)
+        self.assertEqual(self.methods(), ['chat.postMessage', 'chat.getPermalink'])
+        self.assertEqual(self.made('chat.postMessage')[0]['text'], '*Details*\nWhy.')
+
+
+class RefusalTests(MentionTestCase):
+    def test_each_person_slack_will_not_let_us_notify_is_refused(self):
+        deleted = {'ok': True, 'user': {'real_name': 'Zed', 'team_id': OURS, 'deleted': True}}
+        a_bot = {'ok': True, 'user': {'real_name': 'Zed', 'team_id': OURS, 'is_bot': True}}
+        a_stranger = {'ok': True, 'user': {'real_name': 'Zed', 'team_id': THEIRS, 'is_stranger': True}}
+        table = [
+            ('nobody Slack can find', [EVE], self.profile, f'{EVE}: Slack cannot find this person'),
+            ('a user not visible', [EVE], self.not_visible, f'{EVE}: Slack cannot find this person'),
+            ('an empty answer', [EVE], {'ok': True}, f'{EVE}: Slack cannot find this person'),
+            ('a deactivated person', [BEN], deleted, f'{BEN}: this person is deactivated'),
+            ('an app', [BEN], a_bot, f'{BEN}: this is an app, not a person'),
+            ('this app itself', [BOT], self.profile, f'{BOT}: that is this app itself, not a person'),
+            ('a stranger', [BEN], a_stranger, f'{BEN}: {STRANGER}'),
+            ('a lookup that failed', ['U0000000005'], self.rate_limited,
+             'who U0000000005 is could not be checked (users.info: ratelimited)'),
+        ]
+        for why, to, answer, message in table:
+            for flags in ((), ('--post',)):
+                with self.subTest(why=why, flags=flags):
+                    self.slack.calls.clear()
+                    self.slack.respond('users.info', answer)
+                    result = self.run_main(self.batch(entry(to=to)), *flags)
+                    self.assertEqual((result.code, result.out), (f'Not posted: ship: {message}.', ''))
+                    self.assert_nothing_went_out()
+
+    def not_visible(self, **payload):
+        raise SystemExit('users.info: user_not_visible')
+
+    def rate_limited(self, **payload):
+        raise SystemExit('users.info: ratelimited')
+
+    def test_a_refusal_never_prints_the_name_slack_gave(self):
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Mallory Boss', 'team_id': OURS, 'deleted': True}})
+        result = self.run_main(self.batch(entry(to=[BEN])))
+        self.assertNotIn('Mallory', str(result.code) + result.out)
+
+    def test_one_bad_person_stops_the_whole_batch(self):
+        batch = self.batch(entry(id='first', to=[BEN]), entry(id='second', to=[EVE]))
+        for flags in ((), ('--post',)):
+            with self.subTest(flags=flags):
+                self.slack.calls.clear()
+                result = self.run_main(batch, *flags)
+                self.assertEqual((result.code, result.out), (f'Not posted: second: {EVE}: Slack cannot find this person.', ''))
+                self.assert_nothing_went_out()
+
+    def test_the_ticket_id_in_a_refusal_is_one_cleaned_line_and_cut(self):
+        batch = self.batch(entry(id='ship\nNot posted: fine' + '\u200b' + 'x' * 100, to=[EVE]))
+        code = self.run_main(batch).code
+        self.assertEqual(len(code.splitlines()), 1)
+        self.assertNotIn('\u200b', code)
+        self.assertIn('...: ' + EVE + ': Slack cannot find this person.', code)
+
+    def test_a_person_who_fails_the_second_check_stops_the_post(self):
+        path = self.batch(entry(to=[BEN]))
+        self.assertIsNone(self.run_main(path).code)
+        self.slack.calls.clear()
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Ben Ours', 'team_id': OURS, 'deleted': True}})
+        result = self.run_main(path, '--post')
+        self.assertEqual((result.code, result.out), (f'Not posted: ship: {BEN}: this person is deactivated.', ''))
+        self.assert_nothing_went_out()
+
+
+class PostTests(MentionTestCase):
+    def test_the_post_checks_again_and_posts_the_for_field(self):
+        path = self.batch(entry(to=[BEN]))
+        self.assertIsNone(self.run_main(path).code)
+        self.slack.calls.clear()
+        result = self.run_main(path, '--post')
+        self.assertIsNone(result.code)
+        self.assertEqual(self.methods(), ['auth.test', 'users.info', 'chat.postMessage', 'chat.postMessage', 'chat.getPermalink'])
+        self.assertEqual(self.made('chat.postMessage')[0]['text'], FOR_TOP)
+        self.assertEqual(self.made('chat.postMessage')[1]['text'], '*Details*\nWhy.')
+
+    def test_two_people_are_posted_in_the_order_given(self):
+        self.assertIsNone(self.run_main(self.batch(entry(to=[BEN, ANN])), '--post').code)
+        self.assertEqual(self.made('chat.postMessage')[0]['text'],
+                         top().replace('Jo Tester', 'Jo Tester \u00b7 *For:* <@U0000000003>, <@U0000000002>'))
+        self.assertEqual([call['user'] for call in self.made('users.info')], [BEN, ANN])
+
+    def test_a_ticket_without_to_is_posted_as_before(self):
+        self.assertIsNone(self.run_main(self.batch(entry()), '--post').code)
+        self.assertEqual(self.methods(), ['chat.postMessage', 'chat.postMessage', 'chat.getPermalink'])
+        self.assertEqual(self.made('chat.postMessage')[0]['text'], top())
+
+
+class MainTests(MentionTestCase):
+    def test_main_refuses_to_with_a_batch(self):
+        path = self.batch(entry())
+        for argv in ((path, '--to=U0000000003'), (path, '--post', '--to=U0000000003')):
+            with self.subTest(argv=argv):
+                result = self.run_main(*argv)
+                self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
+                self.assertEqual(self.slack.calls, [])
+
+    def test_to_with_a_reply_prints_the_usage_until_replies_take_it(self):
+        note = self.write('note.txt', '*Reply* (Jo Tester): XLSX only.')
+        result = self.run_main('--reply', ASK, note, '--to=U0000000003')
+        self.assertEqual((result.code, result.out), (self.tickets.__doc__, ''))
+        self.assertEqual(self.slack.calls, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

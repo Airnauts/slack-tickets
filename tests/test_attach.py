@@ -14,7 +14,7 @@ import zlib
 from unittest import mock
 
 from helpers import CHANNEL, TicketsTestCase, tickets, within
-from test_list_answers import T1, T2, T3, US, SlackTestCase, lines_of, ticket, top
+from test_list_answers import BEN, T1, T2, T3, US, SlackTestCase, lines_of, ticket, top
 from test_state import git, make_repo, needs_git
 
 SIGNATURE, PNG_END = tickets.PNG_SIGNATURE, tickets.PNG_END
@@ -871,6 +871,23 @@ class PostCodeTests(AttachTestCase):
         self.assertNotEqual(code(details='y'), base)
         self.assertNotEqual(code(top=top('Other?')), base)
         self.assertNotEqual(code(id='b'), base)
+
+    def test_the_post_code_covers_the_mention(self):
+        self.slack.respond('auth.test', US)
+        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Ben Ours'}})
+        self.slack.respond('conversations.history', {'ok': True, 'messages': []})
+        path = self.save('shot.png', ImageBytes.png()[0])
+
+        def batch(**extra):
+            return self.write_json('batch.json', {'tickets': [dict({'id': 'a', 'top': top(), 'details': 'x', 'attach': path}, **extra)]})
+        plain = self.code_of(self.run_main(batch()).out)
+        mentioning = batch(to=[BEN])
+        self.assertNotEqual(self.code_of(self.run_main(mentioning).out), plain)
+        self.slack.calls.clear()
+        result = self.run_main(mentioning, '--post', f'--code={plain}')
+        self.assertEqual(result.code, WRONG_CODE)
+        self.assertEqual((self.slack.calls, self.upload.sent), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'batch.result.json')))
 
     def test_the_code_follows_what_the_result_file_records(self):
         path = self.save('shot.png', ImageBytes.png()[0])
