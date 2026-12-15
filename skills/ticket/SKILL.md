@@ -434,15 +434,17 @@ An assumption of ours that the new material contradicts is asked the same way, w
    "attach": "/path/to/screen.png"}]}`. `route`, `attach` and `to` are optional; see below, and "Mentioning a person"
    for `to`.
 4. **Dry run**: `tickets.py <batch.json>` prints every ticket as it will be posted. Show that to the user. With `to`, it
-   also prints a `Mention:` line for each person: show those too. It also prints a `Post code:`, which the post needs.
+   also prints a `Mention:` line for each person: show those too. With an image, or a `to` still to post, it also
+   prints a `Post code:`, which the post needs.
 5. **On the user's go for the batch shown**, run `tickets.py <batch.json> --post`. One go covers the batch and the
    people it mentions; a changed text needs a new dry run and a new go. When the batch carries an image or a `to`, the
    post is `tickets.py <batch.json> --post --code=<code>`, with the code from the dry run the user saw. After a post
-   with `to`, the script prints a `Mentioned:` line for each person under the ticket's link: tell the user who was
-   mentioned. The script writes `<batch>.result.json` with each ticket's timestamp and link. A second run skips what is
-   already posted, so a failure halfway is safe to repeat. With an image, or a `to` whose top-level message is not
-   posted yet, the repeat starts with a new dry run, shown to the user, and `--post` with its code: the code covers what
-   the result file records, so once anything was posted the old code is refused.
+   with `to`, the script prints a `Mentioned:` line for each person once the ticket's top-level message is posted, just
+   before its link: tell the user who was mentioned. The script writes `<batch>.result.json` with each ticket's
+   timestamp and link. A second run skips what is already posted, so a failure halfway is safe to repeat. With an
+   image, or a `to` whose top-level message is not posted yet, the repeat starts with a new dry run, shown to the user,
+   and `--post` with its code: the code covers what the result file records, so once anything was posted the old code
+   is refused.
 6. **Report** each ticket's link, and note it where the open question lives (the issue, the spec, the pull request),
    so the answer can find its way back.
 
@@ -526,8 +528,8 @@ Then the script writes the mention from a member id. Never type one into the tex
 - **The post.** The dry run prints a `Post code:`, and for a batch a `Mentions:` line that totals the people. The post
   is `--post --code=<code>`, with the code from the dry run the user saw, as with an image. The post code is not the
   user's go: post only on the user's go for the text and the people shown. A changed text or a changed `to` needs a new
-  dry run and a new go. After the post the script prints a `Mentioned:` line for each person, under each ticket's link
-  or before a reply's own lines: tell the user who was mentioned. Slack notifies only the members of the channel.
+  dry run and a new go. After the post the script prints a `Mentioned:` line for each person, just before each ticket's
+  link or before a reply's own lines: tell the user who was mentioned. Slack notifies only the members of the channel.
 - **When the script refuses** a person (a line that starts with `Not posted:`), tell the user what it said and stop.
   Do not post without the mention, or with the name typed in, unless the user then asks for that.
 - **Without a token** nothing is mentioned: the connector posts under the user's own name. Leave `to` and `--to=` out,

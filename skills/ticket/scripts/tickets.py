@@ -130,6 +130,7 @@ NOT_SEEN = (f'Not seen here in the last {WINDOW_DAYS} days: Slack notifies a men
 NOT_CHECKED = 'Not checked without a token: who these member ids are. With a token the dry run and the post check each one.'
 TO_REFUSAL = ('Not posted: --to= takes 1 to 3 different member ids of people, separated by commas, like --to=U0123ABCD; '
               'never Slackbot, a channel or a group.')
+REPLY_REFUSAL = 'Not posted: a reply needs some text, mentions nobody and fits one message.'
 NAME_LENGTH = 60  # characters of a Slack name in a line of the script's own
 PEOPLE = 50  # people --people lists
 LOOKUPS = 80  # users.info calls --people makes, at most
@@ -867,13 +868,13 @@ def check_code(flags, code, what, kind='an image'):
     given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--code=')), None)
     if code is None:
         if given is not None:
-            sys.exit('Not posted: --code= is for a post that carries an image, and this one carries none.')
+            sys.exit('Not posted: --code= is for a post that carries an image or a mention, and this one carries neither.')
         return
     if '--post' in flags and given is None:
         sys.exit(f'Not posted: this {what} carries {kind}, so --post needs --code=<code>, the post code its dry run printed.')
     if '--post' in flags and given != code:  # the new code is never printed: a changed post needs a new dry run, shown
-        sys.exit('Not posted: --code= is not the post code of what would be posted now: the text, the image or what is already posted '
-                 'changed since that dry run. Run the dry run again.')
+        sys.exit('Not posted: --code= is not the post code of what would be posted now: the text, the image, the people mentioned or what '
+                 'is already posted changed since that dry run. Run the dry run again.')
 
 
 def carries(image, mention):
@@ -1162,6 +1163,8 @@ def post(path, flags):
             sent = call('chat.postMessage', tok, channel=channel, text=top_text(t), unfurl_links=False, unfurl_media=False)
             state['ts'], state['channel'] = sent['ts'], channel  # never Slack's answered id: a rerun trusts only this run's channel
             save(result_path, done)
+            for line in mentioned_lines(checked.get(t['id'])):
+                print(line)
             time.sleep(1.2)
         if not state.get('details_ts'):
             reply = call('chat.postMessage', tok, channel=channel, thread_ts=state['ts'], text=details_text(t), unfurl_links=False, unfurl_media=False)
@@ -1189,8 +1192,6 @@ def post(path, flags):
             link = state['link'] = call('chat.getPermalink', tok, read=True, channel=channel, message_ts=state['ts']).get('permalink')
             save(result_path, done)
         print(f'{t["id"]}: {link}')
-        for line in mentioned_lines(checked.get(t['id'])):
-            print(line)
         if image and state.get('file_share') != 'done':
             missing += 1
             print(not_attached(t['id'], state, link))
@@ -1404,21 +1405,23 @@ def writers(message):
     return [user for user in author + (users if isinstance(users, list) else []) if isinstance(user, str) and MEMBER_ID(user)]
 
 
-def channel_people(channel, tok, own, thread=None):
+def channel_people(channel, tok, own):
     """Who wrote in the channel in the last WINDOW_DAYS days, newest first, by member id: each top-level message's author and
-    the people its reply_users names, and those of thread (a message the caller adds, however old), from one read of the
-    channel and no other call. Someone whose last leave is newer than the newest top-level message they started or replied
-    under (a reply counts as made when its thread began, since Slack does not say when) is left out, and so is this app's own
-    user."""
+    the people its reply_users names, from one read of the channel and no other call. An author is ranked by their message, a
+    replier by the thread's latest_reply, since Slack does not say when each replied. Someone whose last leave is newer than
+    the newest top-level message they started or replied under (a reply counts as made when its thread began, since Slack
+    does not say when) is left out, and so is this app's own user."""
     cutoff = time.time() - WINDOW_DAYS * 86400
     found, proven, left = {}, {}, {}
-    for message in history(channel, tok, f'{cutoff:.6f}') + ([thread] if thread else []):
+    for message in history(channel, tok, f'{cutoff:.6f}'):
         last = max(message['ts'], stamp(message.get('latest_reply')) or message['ts'], key=float)
+        repliers = message.get('reply_users')
         if message.get('subtype') in ('channel_leave', 'group_leave') and isinstance(message.get('user'), str):
             left[message['user']] = max(left.get(message['user'], message['ts']), message['ts'], key=float)
         for user in writers(message):
             if user != own.get('user_id'):
-                found[user] = max(found.get(user, last), last, key=float)
+                when = last if isinstance(repliers, list) and user in repliers else message['ts']
+                found[user] = max(found.get(user, when), when, key=float)
                 proven[user] = max(proven.get(user, message['ts']), message['ts'], key=float)
     return sorted((user for user in found if float(left.get(user, 0)) < float(proven[user])), key=lambda user: -float(found[user]))
 
@@ -1470,7 +1473,7 @@ def people_list():
     """--people: who wrote in the channel in the last WINDOW_DAYS days, with the member id a mention takes, the side and the
     Slack name, fresh from users.info: our own workspace first, then the others, newest first within each. At most PEOPLE rows
     and LOOKUPS lookups. Apps, Slackbot, deactivated people, strangers and ids Slack cannot find are left out, and so is
-    anyone Slack did not answer for, who is counted. Writes no state."""
+    anyone Slack could not be reached for, who is counted. A refusal by Slack stops the command. Writes no state."""
     channel, tok = channel_id(), token()
     own = us(tok)
     ids = [user for user in channel_people(channel, tok, own) if user != SLACKBOT]
@@ -1481,6 +1484,8 @@ def people_list():
             profile = people.profile(user)
             if not unreachable(profile, user):
                 rows.append((user, people.side({'user': user}), shown_name(people.known(user), user)))
+        except Refused:
+            raise
         except UNSURE:
             unchecked += 1
     rows.sort(key=lambda row: SIDE_ORDER.get(row[1], len(SIDE_ORDER)))
@@ -1630,13 +1635,16 @@ def reply(ts, path, flags):
     text = text.strip()
     bare = text.translate(EMOJI_GLUE)
     if not text or len(text) > 3500 or any('<@' in t or '<!' in t or BROADCAST(t) for t in (text, bare)):
-        sys.exit('Not posted: a reply needs some text, mentions nobody and fits one message.')
+        sys.exit(REPLY_REFUSAL)
     given_to = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--to=')), None)
     to = None if given_to is None else member_ids(given_to.split(','))
     if given_to is not None and not to:
         sys.exit(TO_REFUSAL)
     if to and re.search(r'^[ *_]*for[ *_]*:', text, re.I | re.M):
         sys.exit('Not posted: the "For" line comes from --to=; take it out of the reply.')
+    posted = f'{text}\n{for_field(to)}' if to else text
+    if len(posted) > 3500:
+        sys.exit(REPLY_REFUSAL)
     if not TIMESTAMP(ts):
         sys.exit("Not posted: the first argument is the thread's timestamp, as printed by --answers or --talk (like 1700000000.000100).")
     given = next((flag.split('=', 1)[1] for flag in flags if flag.startswith('--attach=')), None)
@@ -1646,7 +1654,6 @@ def reply(ts, path, flags):
         if isinstance(image, str):
             sys.exit(f'Not posted: {one_line(given) or "(no file named)"}: {image}.')
     channel, name = channel_id(), state_name()
-    posted = f'{text}\n{for_field(to)}' if to else text
     code = post_code(['reply', channel, ts, posted] + ([image['name'], image['sha256']] if image else [])) if image or to else None
     check_code(flags, code, 'reply', carries(image, to))
     try:
@@ -1683,7 +1690,7 @@ def reply(ts, path, flags):
         if links:
             print('Links in it: ' + ' '.join(links))
         if to:
-            seen = set(channel_people(channel, tok, own, top)) if tok else set()
+            seen = set(channel_people(channel, tok, own)) if tok else set()
             print('--- mentioned in it, each one is notified\n' + '\n'.join(mention_lines(to, notified, seen)))
         if image:
             print('--- the image, in the thread after the reply\n' + '\n'.join(image_lines(image, given)))
@@ -2443,7 +2450,7 @@ def main():
     if (('--json' in flags and command not in ('--list', '--answers', '--talk', '--thread'))
             or (any(flag.startswith('--state=') for flag in flags) and command not in ('--list', '--answers', '--talk'))):
         sys.exit(__doc__)
-    if command == '--people' and any(flag != '--people' and not flag.startswith('--channel=') for flag in flags):
+    if '--people' in flags and any(flag != '--people' and not flag.startswith('--channel=') for flag in flags):
         sys.exit(__doc__)
     attaching = [flag for flag in flags if flag.startswith('--attach=')]
     coded = [flag for flag in flags if flag.startswith('--code=')]

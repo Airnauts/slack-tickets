@@ -23,8 +23,9 @@ TWICE = 'it holds a part twice that a PNG holds once'
 MANY = 'it has too many parts'
 PATH = 'its path is empty or holds a control character'
 KIND = 'only a .png, .jpg or .jpeg file can be attached'
-WRONG_CODE = ('Not posted: --code= is not the post code of what would be posted now: the text, the image or what is already posted '
-              'changed since that dry run. Run the dry run again.')
+WRONG_CODE = ('Not posted: --code= is not the post code of what would be posted now: the text, the image, the people mentioned or what '
+              'is already posted changed since that dry run. Run the dry run again.')
+UNNEEDED_CODE = 'Not posted: --code= is for a post that carries an image or a mention, and this one carries neither.'
 PHYS = b'\x00\x00\x0b\x13\x00\x00\x0b\x13\x01'
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
           'Export it upright and attach that')
@@ -953,10 +954,10 @@ class PostCodeTests(AttachTestCase):
     def test_a_code_on_a_post_without_an_image_is_refused(self):
         self.ready()
         text_only = self.run_main('--reply', T1, self.note, '--post', '--code=' + '0' * 16)
-        self.assertEqual(text_only.code, 'Not posted: --code= is for a post that carries an image, and this one carries none.')
+        self.assertEqual(text_only.code, UNNEEDED_CODE)
         batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x'}]})
         self.assertEqual(self.run_main(batch, '--post', '--code=' + '0' * 16).code,
-                         'Not posted: --code= is for a post that carries an image, and this one carries none.')
+                         UNNEEDED_CODE)
         self.assertNotIn('chat.postMessage', self.slack.methods())
         self.assertEqual(self.slack.made('files.getUploadURLExternal'), [])
 

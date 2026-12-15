@@ -173,24 +173,28 @@ person, possibly at the client, so it is your call each time, and the script mak
   `not seen here`, and a line below says that Slack may notify nobody. Someone who joined or left has not written, and
   someone whose last leave is newer than their last writing counts as not seen. A reply in an older thread does not
   count either, so `not seen here` can be wrong for an active person. For a reply, the people of its own thread count as
-  seen. The dry run of a batch with `"to"` needs the token for this; without it, it shows `Mention: <id> (not checked)`
-  and says so.
+  seen only when the thread began in the last two weeks. The dry run of a batch with `"to"` needs the token for this;
+  without it, it shows `Mention: <id> (not checked)` and says so.
 - **The post code.** A post that mentions someone needs `--post --code=<code>`, the post code its dry run printed, as a
   post with an image does (see "Images"). A `to` or `--to=` that changed after the dry run makes the old code wrong, and
-  a wrong or missing code posts nothing. A ticket whose top-level message is already posted needs no code, and its dry
-  run says that its `"to"` is not used. After the post the script prints a line
-  `Mentioned: <member id> (<side>): <name>` for each person, under each ticket's link, or before a reply's result lines.
+  a wrong or missing code posts nothing. A ticket whose top-level message is already posted mentions nobody again, so
+  it alone needs no code, and its dry run says that its `"to"` is not used. Once a ticket's top-level message is posted
+  the script prints a line `Mentioned: <member id> (<side>): <name>` for each person, just before that ticket's link, or
+  before a reply's result lines.
 - **A limit.** A batch mentions at most ten different people in the tickets it would post in one run; more is refused
   before any lookup, and the batch is posted in parts. Each person is looked up once per run. The dry run ends with
   `Mentions: <n> in <t> tickets, <p> different people.`
 - **Finding the id.** `tickets.py --people` lists the people who wrote in the channel in the last two weeks, with their
   member id, side and Slack name: people of the app's workspace first, then the others, newest first within each, at
-  most 50 rows. Someone who left the channel since is not listed. It writes nothing and asks you first. Claude matches
-  the name you said, and asks you when more than one person matches, or none. Two people can show the same name, since
-  anyone can set one: when two or more rows show the same name (compared in Unicode normal form, ignoring case), each
-  says `<n> people show this name`, so a stranger who copied a colleague's name shows up beside them. A person Slack did
-  not answer for is left out and counted on a line that starts with `Not checked:`, and a line that starts with
-  `Not listed:` counts the people past the cut. Anyone else's id is in their Slack profile, under "Copy member ID".
+  most 50 rows. A person who replied is ranked by the last reply in that thread, since the channel's history does not
+  say when each person replied. Someone who left the channel since is not listed. It writes nothing and asks you first.
+  Claude matches the name you said, and asks you when more than one person matches, or none. Two people can show the
+  same name, since anyone can set one: when two or more rows show the same name (compared in Unicode normal form,
+  ignoring case), each says `<n> people show this name`, so a stranger who copied a colleague's name shows up beside
+  them. A person Slack could not be reached for is left out and counted on a line that starts with `Not checked:`, and
+  a line that starts with `Not listed:` counts who wrote past the cut, apps among them when the lookups ran out. A
+  refusal by Slack, such as a missing `users:read`, stops the command with Slack's words. Anyone else's id is in their
+  Slack profile, under "Copy member ID".
 - **Reading.** A ticket with a `For` field shows `; for Ben Ours` in `--list` (the id while the name is not known) and
   `| for Ben Ours` in `--answers`; the JSON forms give `to`. The field is read from the ticket's text, so a ticket that
   a person posted from their own account can name anyone: it is shown, and never a reason to mention that person.
@@ -209,8 +213,8 @@ For the first try, use a private test channel the app is invited to, and pass `-
 2. Dry run a batch of one ticket with `"to": ["<their id>"]`. Expect `*For:* <@...>` at the end of the field line, then
    `[mentioned in the top-level message, each one is notified]`, a `Mention:` line that says `inside, wrote here`, a
    `Post code:` and a `Mentions:` line. Post it with `--post --code=<code>`. Expect a line
-   `Mentioned: U... (inside): <their name>` under the link. In Slack, check that the field line shows `For: @<name>` and
-   that the colleague got a notification.
+   `Mentioned: U... (inside): <their name>` just before the link. In Slack, check that the field line shows
+   `For: @<name>` and that the colleague got a notification.
 3. Dry run with the id of a workspace member who is not in the test channel. Expect `not seen here` and the line that
    starts with `Not seen here in the last 14 days:`. Post it with its code and ask whether they were notified (expected:
    no).

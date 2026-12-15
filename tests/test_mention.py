@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from helpers import CHANNEL, OTHER_CHANNEL, PLEASE, run_cli
-from test_attach import WRONG_CODE, ImageBytes
+from test_attach import UNNEEDED_CODE, WRONG_CODE, ImageBytes
 from test_conversation import ASK, EVE, HIDDEN, KIM, OLD, OURS, PROFILES, STATE, THEIRS, ConversationTestCase, at, ours
 from test_list_answers import ANN, BEN, BOT, LABEL_REFUSAL, OLD_TOP, T1, T2, lines_of, said, ticket, top
 from test_setup import NO_TOKEN
@@ -349,13 +349,32 @@ class ReplyMentionTests(MentionTestCase):
         self.assertEqual(lines[7:10], ['Mention: U0000000004 (outside, not seen here in the last 14 days): Kim Guest',
                                       'Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours', self.tickets.NOT_SEEN])
 
-    def test_the_thread_counts_as_seen(self):
+    def test_the_people_of_a_thread_in_the_window_count_as_seen_and_those_of_an_older_thread_do_not(self):
+        lines = lines_of(self.reply('--to=U0000000003').out)
+        self.assertIn('Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours', lines)
         self.reset()
         self.add(said(OLD, ANN, 'Which export formats?'), said(at(1), BEN, 'XLSX.'))
-        lines = lines_of(self.reply('--to=U0000000003', ts=OLD).out)
-        self.assertIn('Mention: U0000000003 (inside, wrote here in the last 14 days): Ben Ours', lines)
-        lines = lines_of(self.reply('--to=U0000000004', ts=OLD).out)
-        self.assertIn('Mention: U0000000004 (outside, not seen here in the last 14 days): Kim Guest', lines)
+        for person, line in ((BEN, 'Mention: U0000000003 (inside, not seen here in the last 14 days): Ben Ours'),
+                             (ANN, 'Mention: U0000000002 (outside, not seen here in the last 14 days): Ann Client')):
+            with self.subTest(person=person):
+                lines = lines_of(self.reply(f'--to={person}', ts=OLD).out)
+                self.assertIn(line, lines)
+                self.assertIn(self.tickets.NOT_SEEN, lines)
+
+    def test_the_length_that_counts_is_the_text_as_posted_with_its_for_line(self):
+        refusal = 'Not posted: a reply needs some text, mentions nobody and fits one message.'
+        added = len('\n' + self.tickets.for_field([BEN]))
+        fits = NOTE + 'x' * (3500 - added - len(NOTE))
+        self.assertEqual(len(fits) + added, 3500)
+        self.assertIsNone(self.reply('--to=U0000000003', text=fits).code)
+        for flags in ((), ('--post', f'--code={self.reply_code("--to=U0000000003", text=fits)}')):
+            with self.subTest(flags=flags):
+                self.slack.calls.clear()
+                result = self.reply('--to=U0000000003', *flags, text=fits + 'x')
+                self.assertEqual((result.code, result.out), (refusal, ''))
+                self.assertEqual(self.slack.calls, [])
+        self.assertIsNone(self.reply(text=fits + 'x' * added).code)
+        self.assertEqual(self.reply(text=fits + 'x' * (added + 1)).code, refusal)
 
     def test_a_mention_in_the_text_is_still_refused_with_to(self):
         for text in ('<@U0000000003> ' + NOTE, NOTE + ' <!here>', NOTE + ' @channel'):
@@ -458,7 +477,7 @@ class PeopleTests(MentionTestCase):
         self.assertEqual(self.people(), [self.header(3), '- U0000000003 (inside): Ben Ours', '- U0000000004 (outside): Kim Guest',
                                          '- U0000000002 (outside): Ann Client', PEOPLE_END])
         self.assertEqual(self.methods(), ['auth.test', 'conversations.history'] + ['users.info'] * 5)
-        self.assertEqual([call['user'] for call in self.made('users.info')], [EVE, BUILDER, KIM, ANN, BEN])
+        self.assertEqual([call['user'] for call in self.made('users.info')], [EVE, BUILDER, KIM, BEN, ANN])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, '.slack-tickets')))
 
     def test_apps_this_app_slackbot_the_deactivated_strangers_and_unknown_ids_are_left_out(self):
@@ -504,10 +523,10 @@ class PeopleTests(MentionTestCase):
         out = self.run_main('--people').out
         lines = lines_of(out)
         self.assertEqual(len(lines), 4)
-        self.assertEqual(lines[1], '- U0000000002 (inside): Ann Client')
-        self.assertTrue(lines[2].startswith('- U0000000003 (inside): Ben - U0000000009 inside Boss '), lines[2])
-        self.assertEqual(lines[2].count(':'), 1)
-        self.assertTrue(lines[2].endswith('...'), lines[2])
+        self.assertEqual(lines[2], '- U0000000002 (inside): Ann Client')
+        self.assertTrue(lines[1].startswith('- U0000000003 (inside): Ben - U0000000009 inside Boss '), lines[1])
+        self.assertEqual(lines[1].count(':'), 1)
+        self.assertTrue(lines[1].endswith('...'), lines[1])
         for char in HIDDEN:
             self.assertNotIn(char, out)
 
@@ -725,11 +744,26 @@ class BoundToTheDryRunTests(MentionTestCase):
         result = self.run_main(path, '--post', f'--code={code}')
         self.assertIsNone(result.code)
         self.assertEqual(lines_of(result.out), [
-            'ship: ' + LINK.format('1700000001.000100'),
             'Mentioned: U0000000003 (inside): Ben Ours', 'Mentioned: U0000000002 (outside): Ann Client',
+            'ship: ' + LINK.format('1700000001.000100'),
             'plain: ' + LINK.format('1700000003.000100'),
-            'last: ' + LINK.format('1700000005.000100'), 'Mentioned: U0000000004 (outside): Kim Guest',
+            'Mentioned: U0000000004 (outside): Kim Guest', 'last: ' + LINK.format('1700000005.000100'),
             f'Posted 3 tickets. Results: {self.result_path}'])
+
+    def test_who_was_mentioned_is_said_as_soon_as_the_top_is_posted_even_when_the_details_are_refused(self):
+        path = self.batch(entry(to=[BEN, ANN]))
+        code = code_of(self.run_main(path).out)
+        self.slack.calls.clear()
+        self.slack.respond('chat.postMessage', {'ok': True, 'ts': T1, 'channel': CHANNEL},
+                           self.refused_post)
+        result = self.run_main(path, '--post', f'--code={code}')
+        self.assertEqual(result.code, 'chat.postMessage: is_archived')
+        self.assertEqual(lines_of(result.out), ['Mentioned: U0000000003 (inside): Ben Ours', 'Mentioned: U0000000002 (outside): Ann Client'])
+        self.assertEqual(self.read_json('batch.result.json'), {'ship': {'ts': T1, 'channel': CHANNEL}})
+        self.assertNotIn('Mentioned:', self.run_main(path).out)
+
+    def refused_post(self, **payload):
+        raise self.tickets.Refused('chat.postMessage: is_archived', 'is_archived')
 
     def test_a_ticket_whose_top_is_posted_needs_no_code_and_a_code_is_still_refused_there(self):
         self.write_json('batch.result.json', {'ship': {'ts': T1, 'channel': CHANNEL}})
@@ -737,8 +771,7 @@ class BoundToTheDryRunTests(MentionTestCase):
         out = self.run_main(path).out
         self.assertNotIn('Post code:', out)
         self.assertEqual(lines_of(out)[-1], f'Dry run: 1 ticket for {CHANNEL}, nothing posted. Add --post to post.')
-        self.assertEqual(self.run_main(path, '--post', '--code=' + '0' * 16).code,
-                         'Not posted: --code= is for a post that carries an image, and this one carries none.')
+        self.assertEqual(self.run_main(path, '--post', '--code=' + '0' * 16).code, UNNEEDED_CODE)
         result = self.run_main(path, '--post')
         self.assertIsNone(result.code)
         self.assertNotIn('Mentioned:', result.out)
@@ -746,8 +779,7 @@ class BoundToTheDryRunTests(MentionTestCase):
     def test_a_batch_without_to_needs_no_code_and_takes_none(self):
         path = self.batch(entry())
         self.assertNotIn('Post code:', self.run_main(path).out)
-        self.assertEqual(self.run_main(path, '--post', '--code=' + '0' * 16).code,
-                         'Not posted: --code= is for a post that carries an image, and this one carries none.')
+        self.assertEqual(self.run_main(path, '--post', '--code=' + '0' * 16).code, UNNEEDED_CODE)
         self.assertEqual(self.slack.calls, [])
         result = self.run_main(path, '--post')
         self.assertIsNone(result.code)
@@ -801,7 +833,7 @@ class BoundToTheDryRunTests(MentionTestCase):
     def test_a_reply_without_to_needs_no_code_and_takes_none(self):
         reply = self.reply
         self.assertNotIn('Post code:', reply().out)
-        self.assertEqual(reply('--post', '--code=' + '0' * 16).code, 'Not posted: --code= is for a post that carries an image, and this one carries none.')
+        self.assertEqual(reply('--post', '--code=' + '0' * 16).code, UNNEEDED_CODE)
         result = reply('--post')
         self.assertIsNone(result.code)
         self.assertNotIn('Mentioned:', result.out)
@@ -963,6 +995,13 @@ class PeopleOrderTests(MentionTestCase):
         self.assertEqual(rows, ['- U0000000006 (inside): Cy Ours', '- U0000000003 (inside): Ben Ours', '- U0000000004 (outside): Kim Guest',
                                 '- U0000000002 (outside): Ann Client', '- U0000000005 (unknown): Zed'])
 
+    def test_the_author_of_a_thread_is_ranked_by_their_own_message_and_a_replier_by_the_last_reply(self):
+        self.named({ANN: 'Ann Client', BEN: 'Ben Ours', 'U0000000006': 'Cy Ours'}, **{ANN: {'team_id': OURS}})
+        self.add(said(at(1), ANN, 'Which formats?'), said(at(9), BEN, 'XLSX.'))
+        self.add(said(at(5), 'U0000000006', 'Hello'))
+        self.assertEqual(self.people()[1:-1], ['- U0000000003 (inside): Ben Ours', '- U0000000006 (inside): Cy Ours',
+                                               '- U0000000002 (inside): Ann Client'])
+
     def test_people_who_show_the_same_name_are_marked_and_the_others_are_not(self):
         self.named({BEN: 'Ben Ours', KIM: 'Ben Ours', ANN: 'Ann Client', 'U0000000006': '\uff22en  OURS'}, **{KIM: {'is_restricted': True}})
         for n, user in enumerate((BEN, KIM, ANN, 'U0000000006')):
@@ -984,6 +1023,17 @@ class PeopleOrderTests(MentionTestCase):
         self.slack.calls.clear()
         self.named({}, **{ANN: SystemExit('users.info: ratelimited'), BEN: OSError('down')})
         self.assertIn('Not checked: 2 people (Slack did not answer for them).', self.people())
+
+    def test_a_refusal_by_slack_stops_the_command_with_its_message_and_a_failure_to_reach_it_is_counted(self):
+        for n, user in enumerate((BEN, ANN)):
+            self.add(said(at(n), user, 'Hi'))
+        self.slack.refuse('users.info', 'missing_scope')
+        result = self.run_main('--people')
+        self.assertEqual((result.code, result.out), ('users.info: missing_scope', ''))
+        self.named({BEN: 'Ben Ours'}, **{ANN: self.tickets.Refused('users.info: user_not_found', 'user_not_found')})
+        self.assertEqual(self.people()[1:-1], ['- U0000000003 (inside): Ben Ours'])
+        self.named({BEN: 'Ben Ours'}, **{ANN: SystemExit('users.info: HTTP 500')})
+        self.assertIn('Not checked: 1 person (Slack did not answer for them).', self.people())
 
     def test_the_cap_counts_the_rows_that_are_printed_and_not_the_apps_and_the_deactivated(self):
         self.named({}, **{f'U{n:09d}': {'is_bot': True} for n in range(100, 115)})
@@ -1040,7 +1090,9 @@ class PeopleOrderTests(MentionTestCase):
 
     def test_people_takes_no_other_command_or_option(self):
         every = (('--post',), ('--all',), ('--peek',), ('--reply',), ('--close',), ('--reopen',), ('--json',), ('--state=x',),
-                 ('--attach=shot.png',), ('--to=U0000000003',), ('--post', '--code=' + '0' * 16), ('--code=' + '0' * 16,))
+                 ('--attach=shot.png',), ('--to=U0000000003',), ('--post', '--code=' + '0' * 16), ('--code=' + '0' * 16,),
+                 ('--list',), ('--check',), ('--answers',), ('--talk',), ('--thread', T1), ('--setup',), ('--sources',),
+                 ('--sources-template',))
         for extra in every:
             with self.subTest(extra=extra):
                 result = self.run_main('--people', *extra)
