@@ -12,12 +12,12 @@ KIM = 'U0000000004'  # a guest in the app's workspace
 EVE = 'U0000000009'  # nobody Slack can find
 OURS, THEIRS = 'T0000000001', 'T0000000002'
 OWN = {'ok': True, 'user_id': BOT, 'bot_id': APP, 'team_id': OURS}
-PROFILES = {
+PROFILES = {user: dict(profile, id=user) for user, profile in {
     ANN: {'real_name': 'Ann Client', 'team_id': THEIRS},
     BEN: {'real_name': 'Ben Ours', 'team_id': OURS},
     KIM: {'real_name': 'Kim Guest', 'team_id': OURS, 'is_restricted': True},
     BOT: {'real_name': 'Tickets', 'team_id': OURS, 'is_bot': True},
-}
+}.items()}
 ASK = '1700003000.000100'
 NOW = 1700100000.0
 OLD = f'{int(NOW) - 15 * 86400}.000100'

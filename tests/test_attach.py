@@ -14,7 +14,7 @@ import zlib
 from unittest import mock
 
 from helpers import CHANNEL, TicketsTestCase, tickets, within
-from test_list_answers import T1, T2, T3, US, SlackTestCase, lines_of, ticket, top
+from test_list_answers import BEN, T1, T2, T3, US, SlackTestCase, lines_of, ticket, top
 from test_state import git, make_repo, needs_git
 
 SIGNATURE, PNG_END = tickets.PNG_SIGNATURE, tickets.PNG_END
@@ -23,8 +23,9 @@ TWICE = 'it holds a part twice that a PNG holds once'
 MANY = 'it has too many parts'
 PATH = 'its path is empty or holds a control character'
 KIND = 'only a .png, .jpg or .jpeg file can be attached'
-WRONG_CODE = ('Not posted: --code= is not the post code of what would be posted now: the text, the image or what is already posted '
-              'changed since that dry run. Run the dry run again.')
+WRONG_CODE = ('Not posted: --code= is not the post code of what would be posted now: the text, the image, the people mentioned or what '
+              'is already posted changed since that dry run. Run the dry run again.')
+UNNEEDED_CODE = 'Not posted: --code= is for a post that carries an image or a mention, and this one carries neither.'
 PHYS = b'\x00\x00\x0b\x13\x00\x00\x0b\x13\x01'
 TURNED = ('this photo is stored turned, and it would show sideways once its hidden data is removed. '
           'Export it upright and attach that')
@@ -98,7 +99,7 @@ class AttachTestCase(SlackTestCase):
     def ready(self):
         self.slack.respond('conversations.replies', {'ok': True, 'messages': [ticket(T1)]})
         self.slack.respond('auth.test', US)
-        self.slack.respond('users.info', {'ok': True, 'user': {'real_name': 'Tickets'}})
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'id': user, 'real_name': 'Tickets'}})
 
     def attach(self, path, *flags):
         return self.run_main('--reply', T1, self.note, f'--attach={path}', *flags)
@@ -872,6 +873,33 @@ class PostCodeTests(AttachTestCase):
         self.assertNotEqual(code(top=top('Other?')), base)
         self.assertNotEqual(code(id='b'), base)
 
+    def test_the_post_code_covers_the_mention(self):
+        self.slack.respond('auth.test', US)
+        self.slack.respond('users.info', lambda user, **payload: {'ok': True, 'user': {'id': user, 'real_name': 'Ben Ours'}})
+        self.slack.respond('conversations.history', {'ok': True, 'messages': []})
+        path = self.save('shot.png', ImageBytes.png()[0])
+
+        def batch(**extra):
+            return self.write_json('batch.json', {'tickets': [dict({'id': 'a', 'top': top(), 'details': 'x', 'attach': path}, **extra)]})
+        plain = self.code_of(self.run_main(batch()).out)
+        mentioning = batch(to=[BEN])
+        self.assertNotEqual(self.code_of(self.run_main(mentioning).out), plain)
+        self.slack.calls.clear()
+        result = self.run_main(mentioning, '--post', f'--code={plain}')
+        self.assertEqual(result.code, WRONG_CODE)
+        self.assertEqual((self.slack.calls, self.upload.sent), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, 'batch.result.json')))
+
+    def test_the_reply_code_covers_the_mention(self):
+        self.slack.respond('conversations.history', {'ok': True, 'messages': []})
+        plain, path = self.dry()
+        mentioning = ('--reply', T1, self.note, f'--attach={path}', f'--to={BEN}')
+        self.assertNotEqual(self.code_of(self.run_main(*mentioning).out), plain)
+        self.slack.calls.clear()
+        result = self.run_main(*mentioning, '--post', f'--code={plain}')
+        self.assertEqual(result.code, WRONG_CODE)
+        self.assertEqual((self.slack.calls, self.upload.sent), ([], []))
+
     def test_the_code_follows_what_the_result_file_records(self):
         path = self.save('shot.png', ImageBytes.png()[0])
         batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x', 'attach': path}]})
@@ -926,10 +954,10 @@ class PostCodeTests(AttachTestCase):
     def test_a_code_on_a_post_without_an_image_is_refused(self):
         self.ready()
         text_only = self.run_main('--reply', T1, self.note, '--post', '--code=' + '0' * 16)
-        self.assertEqual(text_only.code, 'Not posted: --code= is for a post that carries an image, and this one carries none.')
+        self.assertEqual(text_only.code, UNNEEDED_CODE)
         batch = self.write_json('batch.json', {'tickets': [{'id': 'a', 'top': top(), 'details': 'x'}]})
         self.assertEqual(self.run_main(batch, '--post', '--code=' + '0' * 16).code,
-                         'Not posted: --code= is for a post that carries an image, and this one carries none.')
+                         UNNEEDED_CODE)
         self.assertNotIn('chat.postMessage', self.slack.methods())
         self.assertEqual(self.slack.made('files.getUploadURLExternal'), [])
 
